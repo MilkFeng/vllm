@@ -8,6 +8,7 @@ from torch.distributed import ProcessGroup
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
+from vllm.config.parallel import SPARSE_ALL2ALL_BACKENDS
 from vllm.distributed.device_communicators.all_reduce_utils import (
     NCCL_SYMM_MEM_ALL_REDUCE_CONFIG,
     should_nccl_symm_mem_ag_rs,
@@ -211,7 +212,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self._log_all_reduce_backend_selection()
 
         if self.use_all2all:
-            if self.all2all_backend in ("naive", "allgather_reducescatter"):
+            if self.all2all_backend in (
+                "naive",
+                "allgather_reducescatter",
+                *SPARSE_ALL2ALL_BACKENDS,
+            ):
                 from .all2all import AgRsAll2AllManager
 
                 self.all2all_manager = AgRsAll2AllManager(

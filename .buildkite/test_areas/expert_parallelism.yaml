@@ -52,7 +52,12 @@ steps:
   - vllm/distributed/eplb
   - vllm/v1/worker/gpu_worker.py
   - tests/distributed/test_eplb_execute.py
+  - tests/distributed/test_sparse_ep.py
+  - vllm/model_executor/layers/fused_moe/sparse_scheduler.py
+  - vllm/model_executor/layers/fused_moe/prepare_finalize/sparse.py
+  - bench/micro_ep.py
   commands:
+  - pytest -v -s tests/distributed/test_sparse_ep.py
   - pytest -v -s tests/distributed/test_eplb_execute.py
   - pytest -v -s tests/distributed/test_eplb_spec_decode.py
   mirror:

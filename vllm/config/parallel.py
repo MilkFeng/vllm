@@ -6,7 +6,7 @@ import socket
 from collections.abc import Callable, Sequence
 from datetime import timedelta
 from functools import cache
-from typing import TYPE_CHECKING, Any, Literal, Self, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, get_args, overload
 
 import regex as re
 import torch
@@ -50,7 +50,11 @@ DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
 ]
+SparseAll2AllBackend = Literal["token_sparse", "sparse_auto"]
+SPARSE_ALL2ALL_BACKENDS = get_args(SparseAll2AllBackend)
 All2AllBackend = Literal[
+    "baseline",
+    SparseAll2AllBackend,
     "naive",
     "pplx",
     "deepep_high_throughput",
@@ -140,6 +144,20 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
 
     """
     requested = config.all2all_backend
+    if requested == "baseline":
+        return "allgather_reducescatter"
+    if requested in SPARSE_ALL2ALL_BACKENDS and (
+        not config.enable_expert_parallel
+        or config.data_parallel_size != 4
+        or config.tensor_parallel_size != 1
+        or config.prefill_context_parallel_size != 1
+        or config.enable_eplb
+        or config.enable_elastic_ep
+        or config.expert_placement_strategy != "linear"
+        or not current_platform.is_cuda()
+    ):
+        logger.warning("Sparse EP topology unsupported, using allgather_reducescatter")
+        return "allgather_reducescatter"
     if requested in ("pplx", "naive"):
         logger.warning(
             "The '%s' all2all backend has been removed. "
@@ -364,6 +382,9 @@ class ParallelConfig:
       BF16/FP16, ModelOpt NVFP4 or 128x128 block FP8 models without LoRA or a
       MoE-EP backend; "allgather_reducescatter" otherwise
 
+    - "baseline": Alias for allgather_reducescatter
+    - "token_sparse": Experimental eager EP=DP=4 BF16 point-to-point dispatch
+    - "sparse_auto": Select an experimental policy using calibration data
     - "allgather_reducescatter": All2all based on allgather and reducescatter
     - "alltoall_batched": All2all based on all_to_all_single, routing each
       token only to the ranks owning its experts, in batched activation format

@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import pytest
+import torch
+
+from vllm.model_executor.layers.fused_moe.sparse_scheduler import (
+    AUTO,
+    BASE,
+    TOKEN,
+    SparseMoEScheduler,
+    analyze_routes,
+)
+
+
+@pytest.mark.parametrize("k", [1, 2, 8])
+def test_unique_packet_preserves_every_slot(k):
+    ids = torch.tensor(
+        [
+            [0, 1, 2, 3, 4, 5, 6, 7],
+            [16, 17, 18, 19, 20, 21, 22, 23],
+            [48, 32, 0, 16, 49, 1, 33, 17],
+            [16, 0, 17, 1, 18, 2, 19, 3],
+            [-1] * 8,
+        ],
+        dtype=torch.int32,
+    )[:, :k]
+    weights = torch.arange(ids.numel(), dtype=torch.float32).view_as(ids) / 32
+    routes = analyze_routes(ids, weights, 0, 64)
+    assert routes.order.is_contiguous()
+    assert routes.rank_mask.tolist() == [
+        1,
+        2,
+        {1: 8, 2: 12, 8: 15}[k],
+        2 if k == 1 else 3,
+        0,
+    ]
+    assert routes.fanout.tolist() == [m.bit_count() for m in routes.rank_mask.tolist()]
+    assert int(routes.local_token_count) == 1
+    assert torch.equal(routes.route_weight, weights)
+    for peer in range(4):
+        expected = [
+            i for i, t in enumerate(ids) if any(int(e) // 16 == peer for e in t)
+        ]
+        expected.sort(key=lambda i: int(routes.dense[i]))
+        assert routes.order[peer, : len(expected)].tolist() == expected
+        assert routes.summary[peer] == len(expected)
+    for i, row in enumerate(ids):
+        for j, expert in enumerate(row):
+            assert routes.assignment_id[i, j] == i * k + j
+            pos = routes.assignment_to_row[i, j]
+            if expert < 0:
+                assert pos == -1
+            else:
+                assert routes.order[expert // 16, pos] == i
+    if k == 8:
+        assert routes.assignment_to_row[1].unique().numel() == 1
+        assert routes.remote_unique_count == 5
+
+
+def metadata(ranks):
+    sizes, summaries = [], []
+    for rank, rows in enumerate(ranks):
+        ids = (
+            torch.tensor(rows, dtype=torch.int32)
+            if rows
+            else torch.empty((0, 2), dtype=torch.int32)
+        )
+        routes = analyze_routes(
+            ids, torch.ones_like(ids, dtype=torch.float32), rank, 64
+        )
+        sizes.append(len(rows))
+        summaries.append(routes.summary.tolist())
+    return summaries, sizes, 4096
+
+
+def test_receive_only_and_local_only():
+    inputs = metadata([[[16, 17], [16, 1]], [], [[32, 33]], []])
+    p = SparseMoEScheduler(TOKEN).plan(*inputs)
+    assert p.backend == TOKEN
+    assert p.active_rank_mask == (True, True, True, False)
+    assert p.active_send == (True, False, True, False)
+    assert p.recv_count[1] == (2, 0, 0, 0)
+    assert p.send_count[0] == (1, 2, 0, 0)
+    assert p.active_edge_mask[0] == (True, True, False, False)
+    assert p.max_send_rows == p.max_recv_rows == 2
+
+
+def test_invalid_metadata_aborts():
+    inputs = metadata([[[0, 1]], [], [], []])
+    inputs[0][0][0] += 1
+    with pytest.raises(RuntimeError, match="metadata"):
+        SparseMoEScheduler(TOKEN).plan(*inputs)
+
+
+def test_memory_fallback():
+    inputs = metadata([[[0, 16, 32]], [], [], []])
+    assert SparseMoEScheduler(TOKEN).plan(*inputs, "memory").backend == BASE
+
+
+@pytest.mark.parametrize(
+    "policy,rows",
+    [
+        (TOKEN, [[[16, 17]], [[32, 33]], [[48, 49]], [[0, 1]]]),
+    ],
+)
+def test_calibration_and_residence(policy, rows):
+    history = dict(
+        p50_us=10, p95_us=20, baseline_p50_us=15, baseline_p95_us=25, switch_us=2
+    )
+    cfg = dict(paths={policy: history}, min_bytes=1)
+    scheduler = SparseMoEScheduler(AUTO, calibration=cfg)
+    inputs = metadata(rows)
+    assert scheduler.plan(*inputs).fallback_reason == "cold_start"
+    assert scheduler.plan(*inputs).fallback_reason == "residence"
+    assert scheduler.plan(*inputs).backend == BASE
+    assert scheduler.plan(*inputs).backend == policy
+    history["switch_us"] = 6
+    assert scheduler.plan(*inputs).backend == BASE
+
+
+def test_independent_batch_windows():
+    costs = dict(
+        p50_us=5, p95_us=7, baseline_p50_us=10, baseline_p95_us=13, switch_us=1
+    )
+    cfg = dict(
+        min_bytes=0,
+        min_residence=1,
+        paths={
+            TOKEN: dict(costs, hidden=4096, min_source=512, max_source=512),
+        },
+    )
+    scheduler = SparseMoEScheduler(AUTO, calibration=cfg)
+    assert scheduler.can_bypass([128] * 4, 4096)
+    assert scheduler.can_bypass([512] * 4, 2048)
+    assert not scheduler.can_bypass([512] * 4, 4096)
+    small = metadata([[[0, 1]], [], [], []])
+    assert scheduler.plan(*small).backend == BASE
+    assert scheduler.plan(*small).backend == BASE
+    assert scheduler.plan(*metadata([[[16, 17]], [], [], []])).backend == BASE
+    large = metadata(
+        [[[0, 1]] * 512, [[16, 17]] * 512, [[32, 33]] * 512, [[48, 49]] * 512]
+    )
+    assert scheduler.plan(*large).backend == TOKEN

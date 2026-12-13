@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import get_current_vllm_config
+from vllm.config.parallel import SPARSE_ALL2ALL_BACKENDS
 from vllm.distributed import (
     GroupCoordinator,
     get_ep_group,
@@ -494,6 +495,47 @@ def maybe_make_prepare_finalize(
             )
 
     elif moe.use_ag_rs_all2all_kernels and allow_new_interface:
+        backend = moe.moe_parallel_config.all2all_backend
+        if backend in SPARSE_ALL2ALL_BACKENDS:
+            config = get_current_vllm_config()
+            extra = config.additional_config
+            options = extra.get("sparse_moe", {}) if isinstance(extra, dict) else {}
+            if backend == "sparse_auto":
+                from .sparse_scheduler import TOKEN, SparseMoEScheduler
+
+                paths = options.get("calibration", {}).get("paths", {})
+                if not SparseMoEScheduler.profitable(paths.get(TOKEN, {})):
+                    logger.info_once("No calibrated sparse EP gain, using native AG/RS")
+                    return make_moe_prepare_and_finalize_naive_dp_ep(
+                        use_monolithic=use_monolithic,
+                        is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,
+                        num_dispatchers=all2all_manager.world_size,
+                    )
+            if (
+                not use_monolithic
+                and config.model_config is not None
+                and config.model_config.enforce_eager
+                and not config.parallel_config.use_ubatching
+                and not moe.is_lora_enabled
+                and moe.num_experts == 4 * moe.num_local_experts
+                and moe.in_dtype == torch.bfloat16
+                and quant_config is not None
+                and quant_config.quant_dtype is None
+            ):
+                from .prepare_finalize.sparse import SparseTokenPrepareAndFinalize
+
+                layers = config.compilation_config.static_forward_context
+                name = next(
+                    (
+                        k
+                        for k, v in layers.items()
+                        if getattr(v, "moe_config", None) is moe
+                    ),
+                    None,
+                )
+                if name is not None:
+                    return SparseTokenPrepareAndFinalize(backend, name, **options)
+            logger.warning_once("Sparse EP requires eager modular BF16, using AG/RS")
         prepare_finalize = make_moe_prepare_and_finalize_naive_dp_ep(
             use_monolithic=use_monolithic,
             is_sequence_parallel=moe.moe_parallel_config.is_sequence_parallel,

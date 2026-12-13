@@ -1,0 +1,331 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Per-layer eager scheduling for four-way expert parallelism."""
+
+from dataclasses import dataclass
+from math import isfinite
+
+import torch
+
+from vllm.triton_utils import tl, triton
+
+EP = 4
+BASE = "baseline"
+TOKEN = "token_sparse"
+AUTO = "sparse_auto"
+
+
+@dataclass
+class Routes:
+    expert_id: torch.Tensor
+    route_weight: torch.Tensor
+    destination_rank: torch.Tensor
+    assignment_id: torch.Tensor
+    assignment_to_row: torch.Tensor
+    rank_mask: torch.Tensor
+    fanout: torch.Tensor
+    local: torch.Tensor
+    sparse: torch.Tensor
+    dense: torch.Tensor
+    order: torch.Tensor
+    summary: torch.Tensor
+
+    @property
+    def local_token_count(self):
+        return self.local.sum()
+
+    @property
+    def remote_unique_count(self):
+        return self.summary[-2]
+
+
+@triton.jit
+def _route_kernel(
+    ids,
+    slots,
+    tokens,
+    order,
+    summary,
+    n,
+    rank,
+    K: tl.constexpr,
+    E: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    t = tl.arange(0, BLOCK)
+    rows = t < n
+    ix = t[:, None] * K + tl.arange(0, K)[None, :]
+    ids_in = tl.load(ids + ix, rows[:, None], other=-1)
+    valid = (ids_in >= 0) & (ids_in < E)
+    dst = tl.where(valid, ids_in // (E // 4), -1).to(tl.int32)
+    mask = tl.full((BLOCK,), 0, tl.int32)
+    fanout = tl.full((BLOCK,), 0, tl.int32)
+    for peer in tl.static_range(4):
+        hit = tl.max((dst == peer).to(tl.int32), 1)
+        mask = mask | (hit << peer)
+        fanout += hit
+    dense = fanout >= 3
+    local = mask == (1 << rank)
+    remote = 0
+    packet_row = tl.full((BLOCK, K), -1, tl.int32)
+    for peer in tl.static_range(4):
+        hit = (mask & (1 << peer)) != 0
+        first = (hit & ~dense).to(tl.int32)
+        last = (hit & dense).to(tl.int32)
+        count = tl.sum(hit.to(tl.int32), 0)
+        pos = (
+            tl.where(dense, tl.sum(first, 0) + tl.cumsum(last, 0), tl.cumsum(first, 0))
+            - 1
+        )
+        packet_row = tl.where(dst == peer, pos[:, None], packet_row)
+        tl.store(order + peer * n + pos, t, hit)
+        tl.store(summary + peer, count)
+        remote += tl.where(peer != rank, count, 0)
+    for degree in tl.static_range(5):
+        tl.store(
+            summary + 4 + degree, tl.sum(((fanout == degree) & rows).to(tl.int32), 0)
+        )
+    tl.store(summary + 9, remote)
+    invalid = (ids_in < -1) | (ids_in >= E)
+    tl.store(summary + 10, tl.max(tl.max(invalid.to(tl.int32), 1), 0))
+    tl.store(slots + ix, dst, rows[:, None])
+    tl.store(slots + n * K + ix, ix, rows[:, None])
+    tl.store(slots + 2 * n * K + ix, packet_row, rows[:, None])
+    tl.store(tokens + t, mask, rows)
+    tl.store(tokens + n + t, fanout, rows)
+    tl.store(tokens + 2 * n + t, local, rows)
+    tl.store(tokens + 3 * n + t, (fanout > 0) & ~local & ~dense, rows)
+    tl.store(tokens + 4 * n + t, dense, rows)
+
+
+def _gpu_routes(ids, weights, rank, num_experts):
+    n, k = ids.shape
+    slots = ids.new_empty((3, n, k), dtype=torch.long)
+    tokens = slots.new_empty((5, n))
+    order = slots.new_empty((EP, n))
+    summary = slots.new_empty((11,))
+    block = max(32, triton.next_power_of_2(n))
+    _route_kernel[(1,)](
+        ids,
+        slots,
+        tokens,
+        order,
+        summary,
+        n,
+        rank,
+        k,
+        num_experts,
+        block,
+        num_warps=1 if block <= 32 else 4,
+    )
+    mask, fanout, local, sparse, dense = tokens.unbind()
+    return Routes(
+        ids,
+        weights,
+        *slots.unbind(),
+        mask,
+        fanout,
+        local.bool(),
+        sparse.bool(),
+        dense.bool(),
+        order,
+        summary,
+    )
+
+
+def analyze_routes(ids, weights, rank, num_experts):
+    """Map each slot to a destination and its row within that peer's packet."""
+    if ids.ndim != 2 or weights.shape != ids.shape or num_experts % EP:
+        raise ValueError("Expected [T,K] routes and evenly placed experts")
+    n, k = ids.shape
+    if (
+        ids.is_cuda
+        and ids.is_contiguous()
+        and n <= 1024
+        and k in (1, 2, 8)
+        and ids.dtype in (torch.int32, torch.int64)
+    ):
+        return _gpu_routes(ids, weights, rank, num_experts)
+    device = ids.device
+    peers = torch.arange(EP, device=device)
+    valid = (ids >= 0) & (ids < num_experts)
+    dest = torch.where(valid, ids // (num_experts // EP), -1)
+    hits = (dest.unsqueeze(-1) == peers).any(1)
+    mask = (hits.long() << peers).sum(1)
+    fanout = hits.sum(1)
+    local = mask == (1 << rank)
+    dense = fanout >= 3
+    sparse = (fanout > 0) & ~local & ~dense
+    # Each peer gets local/sparse rows then dense rows, stable inside a bucket.
+    first = hits & ~dense[:, None]
+    last = hits & dense[:, None]
+    offsets = torch.where(last, first.sum(0) + last.cumsum(0), first.cumsum(0)) - 1
+    assignment = torch.arange(n * k, device=device).view(n, k)
+    row = offsets.gather(1, dest.clamp_min(0).long()).masked_fill(~valid, -1)
+    order = torch.argsort(
+        torch.where(hits, offsets, n).T.contiguous(), dim=1, stable=True
+    )
+    counts = hits.sum(0)
+    hist = (fanout[:, None] == torch.arange(EP + 1, device=device)).sum(0)
+    remote = counts.sum() - counts[rank]
+    invalid = ((ids < -1) | (ids >= num_experts)).any()
+    summary = torch.cat((counts, hist, torch.stack((remote, invalid))))
+    return Routes(
+        ids,
+        weights,
+        dest,
+        assignment,
+        row,
+        mask,
+        fanout,
+        local,
+        sparse,
+        dense,
+        order,
+        summary,
+    )
+
+
+@dataclass(frozen=True)
+class SparseMoEPlan:
+    backend: str
+    token_policy: str
+    active_rank_mask: tuple[bool, ...]
+    active_edge_mask: tuple[tuple[bool, ...], ...]
+    single_or_dual_slot: str
+    precision_contract: str
+    fallback_reason: str | None
+    send_count: tuple
+    recv_count: tuple
+    active_send: tuple
+    active_recv: tuple
+    wire_count: tuple
+    fanout_histogram: tuple
+    max_send_rows: int
+    max_recv_rows: int
+    remote_unique_row_ratio: float
+    estimated_padding_rows: int
+    history: dict
+    switched: bool
+
+
+class SparseMoEScheduler:
+    def __init__(self, backend, *, relaxed=False, calibration=None, slots=1):
+        if backend not in (BASE, TOKEN, AUTO) or slots not in (1, 2):
+            raise ValueError("Invalid sparse policy or slot count")
+        self.backend = backend
+        self.relaxed = relaxed
+        self.calibration = calibration or {}
+        self.slots = slots
+        self.previous = BASE
+        self.residence = 0
+
+    def matches(self, policy, sizes, hidden):
+        record = self.calibration.get("paths", {}).get(policy, {})
+        return (
+            record.get("hidden", hidden) == hidden
+            and min(sizes) >= record.get("min_source", 0)
+            and max(sizes) <= record.get("max_source", max(sizes))
+        )
+
+    def can_bypass(self, sizes, hidden):
+        paths = self.calibration.get("paths", {})
+        return self.backend == AUTO and not (
+            self.matches(TOKEN, sizes, hidden) and self.profitable(paths.get(TOKEN, {}))
+        )
+
+    def plan(self, summaries, sizes, hidden, unsupported=None):
+        if len(summaries) != EP or len(sizes) != EP:
+            raise ValueError("Expected four EP metadata records")
+        send = tuple(tuple(s[:EP]) for s in summaries)
+        recv = tuple(zip(*send))
+        for n, row in zip(sizes, summaries, strict=True):
+            if (
+                len(row) != 11
+                or row[-1]
+                or min(row) < 0
+                or sum(row[4:9]) != n
+                or sum(row[:4]) != sum(i * x for i, x in enumerate(row[4:9]))
+                or max(row[:4]) > n - row[4]
+            ):
+                raise RuntimeError("Invalid route metadata, abort EP step")
+        if any(s[-2] != sum(s[:4]) - s[r] for r, s in enumerate(summaries)):
+            raise RuntimeError("Inconsistent remote count")
+        outgoing = tuple(any(s) for s in send)
+        incoming = tuple(any(s) for s in recv)
+        active = tuple(a or b for a, b in zip(outgoing, incoming))
+        edges = tuple(tuple(bool(v) for v in row) for row in send)
+        hist = tuple(map(sum, zip(*(r[4:9] for r in summaries))))
+        valid = sum(hist[1:])
+        ratio = sum(s[-2] for s in summaries) / max(1, valid * (EP - 1))
+        peak_send = max(sum(row) - row[i] for i, row in enumerate(send))
+        peak_recv = max(sum(row) - row[i] for i, row in enumerate(recv))
+        dense = [sum(s[7:9]) for s in summaries]
+        padding = max(dense) * EP - sum(dense)
+        policy = self.backend
+        reason = unsupported
+        history = {}
+        if policy == AUTO:
+            cfg = self.calibration
+            use_tokens = (
+                self.matches(TOKEN, sizes, hidden)
+                and ratio <= cfg.get("max_remote_ratio", 0.6)
+                and hist[1] + hist[2] >= valid * 0.5
+                and peak_send * hidden * 2 >= cfg.get("min_bytes", 65536)
+            )
+            policy = TOKEN if use_tokens else BASE
+            history = cfg.get("paths", {}).get(policy, {})
+            if not reason:
+                if not self.residence:
+                    reason = "cold_start"
+                elif not valid or policy == BASE:
+                    reason = "dense_or_small"
+                elif self.previous != policy and self.residence < cfg.get(
+                    "min_residence", 3
+                ):
+                    reason = "residence"
+                elif not self.matches(policy, sizes, hidden) or not self.profitable(
+                    history
+                ):
+                    reason = "no_calibrated_gain"
+        if reason:
+            policy = BASE
+        switched = policy != self.previous
+        self.residence = 1 if switched else self.residence + 1
+        self.previous = policy
+        wire = send
+        if policy == BASE:
+            wire = tuple((n,) * EP for n in sizes)
+        return SparseMoEPlan(
+            policy,
+            "gather" if policy == BASE else "local_sparse_dense",
+            active,
+            edges,
+            "dual" if self.slots == 2 else "single",
+            "relaxed" if self.relaxed and policy != BASE else "exact",
+            reason,
+            send,
+            recv,
+            outgoing,
+            incoming,
+            wire,
+            hist,
+            peak_send,
+            peak_recv,
+            ratio,
+            padding,
+            history,
+            switched,
+        )
+
+    @staticmethod
+    def profitable(history):
+        fields = ("p50_us", "p95_us", "baseline_p50_us", "baseline_p95_us", "switch_us")
+        if not all(
+            k in history and isfinite(history[k]) and history[k] >= 0 for k in fields
+        ):
+            return False
+        return all(
+            history[k] + history["switch_us"] < history["baseline_" + k]
+            for k in ("p50_us", "p95_us")
+        )
