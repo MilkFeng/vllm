@@ -73,6 +73,24 @@ def metadata(ranks):
     return summaries, sizes, 4096
 
 
+def test_ep8_token_rows_keep_rank_seven_and_repeated_expert_assignments():
+    ids = torch.tensor(
+        [[0, 8, 16, 24, 32, 40, 48, 56], [56, 58, 59, 57, 60, 61, 62, 63]],
+        dtype=torch.int32,
+    )
+    routes = analyze_routes(ids, torch.ones_like(ids).float(), 0, 64, ep_size=8)
+    assert routes.rank_mask.tolist() == [255, 128]
+    assert routes.order[7].tolist() == [1, 0]
+    assert routes.assignment_to_row[1].tolist() == [0] * 8
+    rows = [routes.summary.tolist()] + [[0] * 19] * 7
+    plan = SparseMoEScheduler(TOKEN).plan(rows, [2] + [0] * 7, 4096)
+    assert plan.backend == TOKEN
+    assert plan.recv_count[7][0] == plan.send_count[0][7] == 2
+    assert plan.fanout_histogram == (0, 1, 0, 0, 0, 0, 0, 0, 1)
+    assert plan.remote_unique_row_ratio == 8 / 14
+    assert plan.estimated_padding_rows == 7
+
+
 def test_receive_only_and_local_only():
     inputs = metadata([[[16, 17], [16, 1]], [], [[32, 33]], []])
     p = SparseMoEScheduler(TOKEN).plan(*inputs)

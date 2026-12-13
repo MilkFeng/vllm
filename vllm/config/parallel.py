@@ -148,7 +148,10 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
         return "allgather_reducescatter"
     if requested in SPARSE_ALL2ALL_BACKENDS and (
         not config.enable_expert_parallel
-        or config.data_parallel_size != 4
+        or (
+            config.data_parallel_size != 4
+            and not (config.data_parallel_size == 8 and requested == "token_sparse")
+        )
         or config.tensor_parallel_size != 1
         or config.prefill_context_parallel_size != 1
         or config.enable_eplb
@@ -383,7 +386,7 @@ class ParallelConfig:
       MoE-EP backend; "allgather_reducescatter" otherwise
 
     - "baseline": Alias for allgather_reducescatter
-    - "token_sparse": Experimental eager EP=DP=4 BF16 point-to-point dispatch
+    - "token_sparse": Experimental eager BF16 dispatch for EP=DP=4 or 8
     - "sparse_auto": Select an experimental policy using calibration data
     - "allgather_reducescatter": All2all based on allgather and reducescatter
     - "alltoall_batched": All2all based on all_to_all_single, routing each

@@ -10,6 +10,7 @@ import torch.distributed as dist
 from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.config.fault_tolerance import ft_tp_barrier_required
+from vllm.config.parallel import SPARSE_ALL2ALL_BACKENDS
 from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.cudagraph_utils import (
@@ -44,6 +45,8 @@ class DPSyncState:
     # Whether every rank's scheduler found that none of its requests can use this
     # step's drafts, so all ranks skip drafting together.
     skip_drafts: bool = False
+    # Real tokens in an eager, decode-only step. Zero includes mixed steps.
+    num_decode_tokens: int = 0
 
 
 def sync_cudagraph_and_dp_padding(
@@ -60,13 +63,20 @@ def sync_cudagraph_and_dp_padding(
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
+    has_prefill: bool | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Coordinates the batch descriptor and DP padding across all ranks.
 
     Returns (synced_batch_desc, sync). `sync` is None when no rank has work.
     """
     assert dp_size > 1, "DP size must be greater than 1"
-    tensor = torch.zeros(7, dp_size, dtype=torch.int32, device="cpu")
+    track_decode = (
+        parallel_config is not None
+        and parallel_config.all2all_backend in SPARSE_ALL2ALL_BACKENDS
+    )
+    tensor = torch.zeros(
+        8 if track_decode else 7, dp_size, dtype=torch.int32, device="cpu"
+    )
     tensor[0][dp_rank] = num_tokens
     tensor[1][dp_rank] = desired_batch_desc.cg_mode.value
     tensor[2][dp_rank] = uniform_token_count or 0  # (0 means None)
@@ -74,6 +84,9 @@ def sync_cudagraph_and_dp_padding(
     tensor[4][dp_rank] = int(allow_ubatching)
     tensor[5][dp_rank] = num_reqs
     tensor[6][dp_rank] = int(allow_skip_drafts)
+    if track_decode and has_prefill is not None:
+        # Dummy ranks contribute zero. Even a one-token prompt vetoes decode.
+        tensor[7][dp_rank] = -1 if has_prefill else num_tokens
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
@@ -211,6 +224,11 @@ def sync_cudagraph_and_dp_padding(
             )
 
     # An eager vote or a missing shared graph leaves each rank's batch unpadded.
+    num_decode_tokens = 0
+    if track_decode and not should_skip_dp_coordination():
+        counts = tensor[7].tolist()
+        if -1 not in counts:
+            num_decode_tokens = sum(counts)
     return (
         BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
@@ -225,6 +243,7 @@ def sync_cudagraph_and_dp_padding(
             eager=True,
             num_reqs=synced_num_reqs,
             skip_drafts=skip_drafts,
+            num_decode_tokens=num_decode_tokens,
         ),
     )
 
@@ -244,6 +263,7 @@ def dispatch_cg_and_sync_dp(
     uniform_decode: bool = False,
     allow_skip_drafts: bool = False,
     dp_sync_state: DPSyncState | None = None,
+    has_prefill: bool | None = None,
 ) -> tuple[BatchExecutionDescriptor, DPSyncState | None]:
     """Pick a cudagraph descriptor for this batch, agreeing it across DP ranks.
 
@@ -279,6 +299,7 @@ def dispatch_cg_and_sync_dp(
         allow_skip_drafts: Whether this rank allows skipping drafts, because
             none of its requests can use this step's drafts. Agreed across ranks
             (all must allow it) into `DPSyncState.skip_drafts`.
+        has_prefill: Whether any local request is prefilling. None for dummy ranks.
         dp_sync_state: Agreement from a prior dispatch over this same batch, to reuse.
             Must come from a batch with this same padded `num_tokens` and the
             same `uniform_token_count`; `num_reqs` may differ, as neither
@@ -366,4 +387,5 @@ def dispatch_cg_and_sync_dp(
         allow_ubatching=allow_ubatching,
         uniform_decode=uniform_decode,
         allow_skip_drafts=allow_skip_drafts,
+        has_prefill=has_prefill,
     )

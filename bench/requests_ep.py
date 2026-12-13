@@ -98,15 +98,20 @@ def main():
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--count", type=int, default=16)
     parser.add_argument("--length", type=int, default=8)
+    parser.add_argument("--ep", type=int, choices=(4, 8), default=4)
+    parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 4])
     args = parser.parse_args()
     large = args.run.startswith("prefill-")
     path = Path("results/sharegpt-504.json" if large else "results/sharegpt.json")
     if not path.exists():
         prepare(path, large)
     prompts = json.loads(path.read_text())
-    assert args.count % 4 == 0 and args.length >= 2
+    assert (
+        all(c >= 1 and args.count % c == 0 for c in args.concurrency)
+        and args.length >= 2
+    )
     jobs = [
-        (i, p, i % 4, args.length)
+        (i, p, i % args.ep, args.length)
         for i, p in enumerate(prompts[args.offset : args.offset + args.count])
     ]
     assert len(jobs) == args.count
@@ -115,8 +120,10 @@ def main():
     request((-1, prompts[-1], 0, args.length))
     rows = []
     summary = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        for concurrency in [1, 4]:
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(args.concurrency)
+    ) as pool:
+        for concurrency in args.concurrency:
             started = time.perf_counter()
             batch = []
             for offset in range(0, len(jobs), concurrency):

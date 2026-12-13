@@ -23,3 +23,7 @@
 `vllm/distributed/device_communicators/all2all.py::AgRsAll2AllManager` 在本部署的非序列并行模式选 DP group。等长和变长分别经 `cuda_communicator.py` 与 `pynccl.py` 的 gather、scatter 接口实现，变长可拆成按根排序的 Broadcast 和 Reduce。基线要求全组同序进入。实验的 `prepare_finalize/sparse.py` 使用已有 EP device group 的 ProcessGroupNCCL，先全组 metadata，再按计划 `batch_isend_irecv`。Work.wait 将依赖交给当前 CUDA 流，切换前排空本层记录的完成事件。基线的 DBO 双流和 graph capture 依赖静态形状或调度，实验限定 eager 且关闭 ubatching。
 
 配置解析在 `vllm/config/parallel.py`。CUDA communicator 和 `fused_moe/config.py` 复用 AG/RS 管理器，`all2all_utils.py` 在 Standard 模块化分支选择实验 P/F，原生构造函数承担冷启动和静态回退。
+
+## 八卡 Feature A 的共享内存入口
+
+`all2all_utils.py::maybe_make_prepare_finalize` 在显式开启共享内存与放宽精度时选择 `prepare_finalize/token_ep8.py::TokenPrefillEP8`。其 `prepare` 调用 `token_ep8.cu::prefill_pull8` 完成 GPU 握手、来源写入及按目标读取。专家和 Combine 复用原生模块。`bench/prefill_ab.py` 通过本机测试服务的 `bench/token_ab.py::TokenWorker` 在请求轮次之间进行原生、A 和影子模式切换。

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Eager EP4 BF16 Standard-layout dispatch with vLLM expert kernels."""
+"""Eager BF16 Standard-layout dispatch with vLLM expert kernels."""
 
 import json
 import zlib
@@ -22,6 +22,7 @@ from vllm.model_executor.layers.fused_moe.sparse_scheduler import (
     AUTO,
     BASE,
     EP,
+    TOKEN,
     SparseMoEScheduler,
     analyze_routes,
 )
@@ -72,6 +73,9 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
         backend,
         layer_id,
         *,
+        ep_size=EP,
+        min_token_rows=0,
+        log_token_stats=False,
         relaxed=False,
         calibration=None,
         slots=1,
@@ -79,11 +83,13 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
         record_routes=False,
         verify=False,
     ):
-        super().__init__(is_sequence_parallel=False, num_dispatchers=EP)
+        super().__init__(is_sequence_parallel=False, num_dispatchers=ep_size)
         self.scheduler = SparseMoEScheduler(
             backend, relaxed=relaxed, calibration=calibration, slots=slots
         )
         self.layer_id = layer_id
+        self.min_token_rows = min_token_rows
+        self.log_token_stats = log_token_stats
         self.step_id = 0
         self.trace = Path(trace_dir) if trace_dir else None
         if self.trace:
@@ -107,6 +113,7 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
                     backend,
                     relaxed,
                     calibration,
+                    min_token_rows,
                     slots,
                     verify,
                     bool(self.trace),
@@ -148,6 +155,8 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
         assert metadata is not None
         sizes = metadata.get_chunk_sizes_across_dp_rank()
         assert sizes is not None
+        peers = self.num_dispatchers()
+        assert len(sizes) == peers
         started = perf_counter_ns()
         n, h = x.shape
         k = ids.shape[1]
@@ -164,7 +173,8 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
         )
         if x.is_cuda:
             free, _ = torch.accelerator.get_memory_info(x.device)
-            supported &= free >= (sum(sizes) + EP * n) * (h * 16 + 32 * k) + (64 << 20)
+            required = (sum(sizes) + peers * n) * (h * 16 + 32 * k)
+            supported &= free >= required + (64 << 20)
         state = f"{self.scheduler.previous}/{self.scheduler.residence}".encode()
         header = [
             zlib.crc32(state, self.signature),
@@ -179,27 +189,34 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
             n,
             int(supported),
         ]
+        header_size = len(header)
         if self.packet is None:
-            self.packet = x.new_empty(27, dtype=torch.long)
-            self.gathered = self.packet.new_empty(EP * 27)
+            words = header_size + 2 * peers + 3
+            self.packet = x.new_empty(words, dtype=torch.long)
+            self.gathered = self.packet.new_empty(peers * words)
         packet, gathered = self.packet, self.gathered
-        packet[:16].copy_(
+        packet[:header_size].copy_(
             torch.tensor(header, dtype=torch.long, device="cpu"), non_blocking=True
         )
-        routes = analyze_routes(ids, weights, rank, num_experts)
-        packet[16:].copy_(routes.summary)
+        routes = analyze_routes(ids, weights, rank, num_experts, peers)
+        packet[header_size:].copy_(routes.summary)
         exchange = perf_counter_ns()
         dist.all_gather_single(gathered, packet, group=group.device_group)
         wait = perf_counter_ns()
-        rows = gathered.view(EP, -1).cpu().tolist()
+        rows = gathered.view(peers, -1).cpu().tolist()
         decision = perf_counter_ns()
         for peer, row in enumerate(rows):
-            if row[:13] != header[:13] or row[13:15] != [peer, sizes[peer]]:
+            if row[: header_size - 1] != [*header[:-3], peer, sizes[peer]]:
                 raise RuntimeError("EP round, config, dtype or shape mismatch")
-        reason = None if all(r[15] for r in rows) else "capability_or_memory"
+        reason = (
+            None if all(r[header_size - 1] for r in rows) else "capability_or_memory"
+        )
         if self.marlin and not self.scheduler.relaxed and sum(sizes) not in (4, 8):
             reason = "marlin_exact_shape"
-        plan = self.scheduler.plan([r[16:] for r in rows], sizes, h, reason)
+        if self.scheduler.backend == TOKEN and max(sizes) < self.min_token_rows:
+            reason = "small_token_batch"
+        summaries = [r[header_size:] for r in rows]
+        plan = self.scheduler.plan(summaries, sizes, h, reason)
         self.consensus = True
         self.last_plan = plan
         self.stats = dict(
@@ -216,6 +233,15 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
         )
         if plan.fallback_reason:
             logger.info_once("Sparse EP fallback: %s", plan.fallback_reason)
+        if self.log_token_stats and rank == 0 and plan.backend == TOKEN:
+            logger.info(
+                "Token EP layer=%s step=%d sizes=%s hist=%s remote=%d",
+                self.layer_id,
+                self.step_id,
+                sizes,
+                plan.fanout_histogram,
+                sum(s[-2] for s in summaries),
+            )
         if self.record_routes and self.trace:
             self.stats["ids"] = ids.cpu().tolist()
             self.stats["weights"] = weights.cpu().tolist()
@@ -226,11 +252,12 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
         assert plan is not None
         rank = get_ep_group().rank_in_group
         counts = plan.wire_count
+        peers = len(counts)
         n, h = x.shape
         all_rows = torch.arange(n, device=x.device)
         sends = {}
         receives = {}
-        for peer in range(EP):
+        for peer in range(peers):
             count = counts[rank][peer]
             index = routes.order[peer][:count]
             if count:
@@ -261,7 +288,7 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
             )
             # Keep baseline M, global source order and k slots for identical
             # shape-dependent GEMM choices. Missing rows map to a remote expert.
-            remote = ((rank + 1) % EP) * (num_experts // EP)
+            remote = ((rank + 1) % peers) * (num_experts // peers)
             out = x.new_zeros((total, h))
             out_ids = ids.new_full((total, ids.shape[1]), remote)
             out_weights = weights.new_zeros(out_ids.shape)
@@ -300,6 +327,15 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
             raise RuntimeError("Unfinished sparse EP round")
         self.step_id += 1
         self.last_plan = None
+        if self.min_token_rows and self.scheduler.backend == TOKEN and not self.trace:
+            metadata = get_forward_context().dp_metadata
+            assert metadata is not None
+            sizes = metadata.get_chunk_sizes_across_dp_rank()
+            assert sizes is not None
+            if max(sizes) < self.min_token_rows:
+                self.stats = {"fallback_reason": "small_token_batch"}
+                logger.info_once("Sparse EP fallback: small token batch")
+                return super().prepare(*args)
         if self.scheduler.backend == AUTO and self.consensus and not self.trace:
             metadata = get_forward_context().dp_metadata
             assert metadata is not None
@@ -362,7 +398,7 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
 
         x, weights, ids, num_experts, expert_map, apply_input, _, _ = args
         layer = get_forward_context().no_compile_layers[self.layer_id].routed_experts
-        baseline = MoEPrepareAndFinalizeNaiveDPEPModular(False, EP)
+        baseline = MoEPrepareAndFinalizeNaiveDPEPModular(False, self.num_dispatchers())
         impl = FusedMoEKernelModularImpl(baseline, self.experts)
         full, scale, metadata, full_ids, full_weights = baseline.prepare(*args)
         assert full_ids is not None and full_weights is not None

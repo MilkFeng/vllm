@@ -517,7 +517,8 @@ def maybe_make_prepare_finalize(
                 and config.model_config.enforce_eager
                 and not config.parallel_config.use_ubatching
                 and not moe.is_lora_enabled
-                and moe.num_experts == 4 * moe.num_local_experts
+                and moe.num_experts
+                == all2all_manager.world_size * moe.num_local_experts
                 and moe.in_dtype == torch.bfloat16
                 and quant_config is not None
                 and quant_config.quant_dtype is None
@@ -534,7 +535,35 @@ def maybe_make_prepare_finalize(
                     None,
                 )
                 if name is not None:
-                    return SparseTokenPrepareAndFinalize(backend, name, **options)
+                    if (
+                        all2all_manager.world_size == 8
+                        and backend == "token_sparse"
+                        and options.get("token_shm")
+                    ):
+                        if (
+                            not options.get("relaxed")
+                            or config.parallel_config.nnodes != 1
+                            or moe.num_experts != 256
+                            or moe.hidden_dim != 2048
+                            or moe.experts_per_token != 8
+                        ):
+                            logger.info_once(
+                                "EP8 token SHM requires relaxed single-node "
+                                "H2048/E256/K8, using native AG/RS"
+                            )
+                            return make_moe_prepare_and_finalize_naive_dp_ep(
+                                use_monolithic=False,
+                                is_sequence_parallel=False,
+                                num_dispatchers=8,
+                            )
+                        from .prepare_finalize.token_ep8 import TokenPrefillEP8
+
+                        return TokenPrefillEP8(name, options.get("min_token_rows", 128))
+                    if "token_shm" in options:
+                        options = {k: v for k, v in options.items() if k != "token_shm"}
+                    return SparseTokenPrepareAndFinalize(
+                        backend, name, ep_size=all2all_manager.world_size, **options
+                    )
             logger.warning_once("Sparse EP requires eager modular BF16, using AG/RS")
         prepare_finalize = make_moe_prepare_and_finalize_naive_dp_ep(
             use_monolithic=use_monolithic,

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Per-layer eager scheduling for four-way expert parallelism."""
+"""Per-layer eager scheduling for expert parallelism."""
 
 from dataclasses import dataclass
 from math import isfinite
@@ -51,24 +51,25 @@ def _route_kernel(
     K: tl.constexpr,
     E: tl.constexpr,
     BLOCK: tl.constexpr,
+    PEERS: tl.constexpr,
 ):
     t = tl.arange(0, BLOCK)
     rows = t < n
     ix = t[:, None] * K + tl.arange(0, K)[None, :]
     ids_in = tl.load(ids + ix, rows[:, None], other=-1)
     valid = (ids_in >= 0) & (ids_in < E)
-    dst = tl.where(valid, ids_in // (E // 4), -1).to(tl.int32)
+    dst = tl.where(valid, ids_in // (E // PEERS), -1).to(tl.int32)
     mask = tl.full((BLOCK,), 0, tl.int32)
     fanout = tl.full((BLOCK,), 0, tl.int32)
-    for peer in tl.static_range(4):
+    for peer in tl.static_range(PEERS):
         hit = tl.max((dst == peer).to(tl.int32), 1)
         mask = mask | (hit << peer)
         fanout += hit
-    dense = fanout >= 3
+    dense = fanout > PEERS // 2
     local = mask == (1 << rank)
     remote = 0
     packet_row = tl.full((BLOCK, K), -1, tl.int32)
-    for peer in tl.static_range(4):
+    for peer in tl.static_range(PEERS):
         hit = (mask & (1 << peer)) != 0
         first = (hit & ~dense).to(tl.int32)
         last = (hit & dense).to(tl.int32)
@@ -81,13 +82,14 @@ def _route_kernel(
         tl.store(order + peer * n + pos, t, hit)
         tl.store(summary + peer, count)
         remote += tl.where(peer != rank, count, 0)
-    for degree in tl.static_range(5):
+    for degree in tl.static_range(PEERS + 1):
         tl.store(
-            summary + 4 + degree, tl.sum(((fanout == degree) & rows).to(tl.int32), 0)
+            summary + PEERS + degree,
+            tl.sum(((fanout == degree) & rows).to(tl.int32), 0),
         )
-    tl.store(summary + 9, remote)
+    tl.store(summary + 2 * PEERS + 1, remote)
     invalid = (ids_in < -1) | (ids_in >= E)
-    tl.store(summary + 10, tl.max(tl.max(invalid.to(tl.int32), 1), 0))
+    tl.store(summary + 2 * PEERS + 2, tl.max(tl.max(invalid.to(tl.int32), 1), 0))
     tl.store(slots + ix, dst, rows[:, None])
     tl.store(slots + n * K + ix, ix, rows[:, None])
     tl.store(slots + 2 * n * K + ix, packet_row, rows[:, None])
@@ -98,12 +100,12 @@ def _route_kernel(
     tl.store(tokens + 4 * n + t, dense, rows)
 
 
-def _gpu_routes(ids, weights, rank, num_experts):
+def _gpu_routes(ids, weights, rank, num_experts, ep_size):
     n, k = ids.shape
     slots = ids.new_empty((3, n, k), dtype=torch.long)
     tokens = slots.new_empty((5, n))
-    order = slots.new_empty((EP, n))
-    summary = slots.new_empty((11,))
+    order = slots.new_empty((ep_size, n))
+    summary = slots.new_empty((2 * ep_size + 3,))
     block = max(32, triton.next_power_of_2(n))
     _route_kernel[(1,)](
         ids,
@@ -116,6 +118,7 @@ def _gpu_routes(ids, weights, rank, num_experts):
         k,
         num_experts,
         block,
+        ep_size,
         num_warps=1 if block <= 32 else 4,
     )
     mask, fanout, local, sparse, dense = tokens.unbind()
@@ -133,9 +136,9 @@ def _gpu_routes(ids, weights, rank, num_experts):
     )
 
 
-def analyze_routes(ids, weights, rank, num_experts):
+def analyze_routes(ids, weights, rank, num_experts, ep_size=EP):
     """Map each slot to a destination and its row within that peer's packet."""
-    if ids.ndim != 2 or weights.shape != ids.shape or num_experts % EP:
+    if ids.ndim != 2 or weights.shape != ids.shape or num_experts % ep_size:
         raise ValueError("Expected [T,K] routes and evenly placed experts")
     n, k = ids.shape
     if (
@@ -145,16 +148,16 @@ def analyze_routes(ids, weights, rank, num_experts):
         and k in (1, 2, 8)
         and ids.dtype in (torch.int32, torch.int64)
     ):
-        return _gpu_routes(ids, weights, rank, num_experts)
+        return _gpu_routes(ids, weights, rank, num_experts, ep_size)
     device = ids.device
-    peers = torch.arange(EP, device=device)
+    peers = torch.arange(ep_size, device=device)
     valid = (ids >= 0) & (ids < num_experts)
-    dest = torch.where(valid, ids // (num_experts // EP), -1)
+    dest = torch.where(valid, ids // (num_experts // ep_size), -1)
     hits = (dest.unsqueeze(-1) == peers).any(1)
     mask = (hits.long() << peers).sum(1)
     fanout = hits.sum(1)
     local = mask == (1 << rank)
-    dense = fanout >= 3
+    dense = fanout > ep_size // 2
     sparse = (fanout > 0) & ~local & ~dense
     # Each peer gets local/sparse rows then dense rows, stable inside a bucket.
     first = hits & ~dense[:, None]
@@ -166,7 +169,7 @@ def analyze_routes(ids, weights, rank, num_experts):
         torch.where(hits, offsets, n).T.contiguous(), dim=1, stable=True
     )
     counts = hits.sum(0)
-    hist = (fanout[:, None] == torch.arange(EP + 1, device=device)).sum(0)
+    hist = (fanout[:, None] == torch.arange(ep_size + 1, device=device)).sum(0)
     remote = counts.sum() - counts[rank]
     invalid = ((ids < -1) | (ids >= num_experts)).any()
     summary = torch.cat((counts, hist, torch.stack((remote, invalid))))
@@ -235,33 +238,37 @@ class SparseMoEScheduler:
         )
 
     def plan(self, summaries, sizes, hidden, unsupported=None):
-        if len(summaries) != EP or len(sizes) != EP:
-            raise ValueError("Expected four EP metadata records")
-        send = tuple(tuple(s[:EP]) for s in summaries)
+        peers = len(sizes)
+        if len(summaries) != peers or not (
+            peers == EP or (peers == 8 and self.backend == TOKEN)
+        ):
+            raise ValueError("Invalid EP metadata count")
+        send = tuple(tuple(s[:peers]) for s in summaries)
         recv = tuple(zip(*send))
         for n, row in zip(sizes, summaries, strict=True):
+            degrees = row[peers:-2]
             if (
-                len(row) != 11
+                len(row) != 2 * peers + 3
                 or row[-1]
                 or min(row) < 0
-                or sum(row[4:9]) != n
-                or sum(row[:4]) != sum(i * x for i, x in enumerate(row[4:9]))
-                or max(row[:4]) > n - row[4]
+                or sum(degrees) != n
+                or sum(row[:peers]) != sum(i * x for i, x in enumerate(degrees))
+                or max(row[:peers]) > n - degrees[0]
             ):
                 raise RuntimeError("Invalid route metadata, abort EP step")
-        if any(s[-2] != sum(s[:4]) - s[r] for r, s in enumerate(summaries)):
+        if any(s[-2] != sum(s[:peers]) - s[r] for r, s in enumerate(summaries)):
             raise RuntimeError("Inconsistent remote count")
         outgoing = tuple(any(s) for s in send)
         incoming = tuple(any(s) for s in recv)
         active = tuple(a or b for a, b in zip(outgoing, incoming))
         edges = tuple(tuple(bool(v) for v in row) for row in send)
-        hist = tuple(map(sum, zip(*(r[4:9] for r in summaries))))
+        hist = tuple(map(sum, zip(*(r[peers:-2] for r in summaries))))
         valid = sum(hist[1:])
-        ratio = sum(s[-2] for s in summaries) / max(1, valid * (EP - 1))
+        ratio = sum(s[-2] for s in summaries) / max(1, valid * (peers - 1))
         peak_send = max(sum(row) - row[i] for i, row in enumerate(send))
         peak_recv = max(sum(row) - row[i] for i, row in enumerate(recv))
-        dense = [sum(s[7:9]) for s in summaries]
-        padding = max(dense) * EP - sum(dense)
+        dense = [sum(s[peers + peers // 2 + 1 : -2]) for s in summaries]
+        padding = max(dense) * peers - sum(dense)
         policy = self.backend
         reason = unsupported
         history = {}
@@ -295,7 +302,7 @@ class SparseMoEScheduler:
         self.previous = policy
         wire = send
         if policy == BASE:
-            wire = tuple((n,) * EP for n in sizes)
+            wire = tuple((n,) * peers for n in sizes)
         return SparseMoEPlan(
             policy,
             "gather" if policy == BASE else "local_sparse_dense",

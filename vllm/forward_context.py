@@ -79,6 +79,7 @@ class DPMetadata:
 
     # NOTE: local_sizes should only be set by the chunked_sizes context manager
     local_sizes: list[int] | None = None
+    num_decode_tokens: int = 0
 
     @staticmethod
     def make(
@@ -282,6 +283,7 @@ def set_forward_context(
     slot_mapping: dict[str, torch.Tensor] | list[dict[str, torch.Tensor]] | None = None,
     skip_compiled: bool = False,
     is_padding: torch.Tensor | None = None,
+    num_decode_tokens: int = 0,
 ):
     """A context manager that stores the current forward context,
     can be attention metadata, etc.
@@ -322,6 +324,7 @@ def set_forward_context(
         dp_metadata = DPMetadata.make(
             vllm_config.parallel_config, num_tokens or 0, num_tokens_across_dp
         )
+        dp_metadata.num_decode_tokens = num_decode_tokens
 
     # Preserve the batch size before model-level sequence parallelism.
     if num_tokens is not None:

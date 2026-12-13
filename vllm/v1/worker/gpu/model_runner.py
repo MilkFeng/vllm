@@ -1958,6 +1958,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
+            has_prefill=batch_req_state.has_prefill if batch_req_state else None,
         )
 
         if batch_desc.num_tokens == 0:
@@ -2221,6 +2222,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                num_decode_tokens=dp_sync_state.num_decode_tokens
+                if dp_sync_state
+                else 0,
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata

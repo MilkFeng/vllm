@@ -50,8 +50,8 @@ DTYPE = torch.bfloat16
 ROUTES = ("uniform", "20", "37.5", "60", "75", "local", "cross")
 
 
-def synthetic(n, k, route, rank, experts, rng):
-    per = experts // 4
+def synthetic(n, k, route, rank, experts, rng, ep_size=4):
+    per = experts // ep_size
     prob = np.ones(experts)
     if route == "local":
         prob[:] = 0
@@ -63,7 +63,7 @@ def synthetic(n, k, route, rank, experts, rng):
     elif route != "uniform":
         share = float(route) / 100
         prob[:per] = share
-        prob[per:] = (1 - share) / 3
+        prob[per:] = (1 - share) / (ep_size - 1)
     # Sample unique experts in slot order without replacement.
     scores = rng.exponential(size=(n, experts))
     scores[:, prob == 0] = np.inf
@@ -74,6 +74,12 @@ def synthetic(n, k, route, rank, experts, rng):
 
 def cases(args, rank):
     rng = np.random.default_rng(args.seed + rank)
+    if args.suite == "token":
+        peers = dist.get_world_size()
+        for n, k, route in product(args.rows, args.topk, args.shapes):
+            sizes = [n] * peers
+            yield route, "equal", sizes, *synthetic(n, k, route, rank, 64, rng, peers)
+        return
     if args.suite == "replay":
         with (args.replay / f"rank{rank}.jsonl").open() as f:
             for line in f:
@@ -110,29 +116,51 @@ def cases(args, rank):
         yield route, "mixed", sizes, *synthetic(sizes[rank], k, route, rank, 64, rng)
 
 
-def build(config, rank, device, hidden, intermediate, experts, k, policy, slots, args):
-    parallel = FusedMoEParallelConfig.make(1, 1, 4, 1, config.parallel_config)
+def build(
+    config,
+    rank,
+    device,
+    hidden,
+    intermediate,
+    experts,
+    k,
+    policy,
+    slots,
+    args,
+    *,
+    marlin=None,
+):
+    peers = config.parallel_config.data_parallel_size
+    parallel = FusedMoEParallelConfig.make(1, 1, peers, 1, config.parallel_config)
     moe = FusedMoEConfig(
         num_experts=experts,
         experts_per_token=k,
         hidden_dim=hidden,
         intermediate_size=intermediate,
-        num_local_experts=experts // 4,
+        num_local_experts=experts // peers,
         num_logical_experts=experts,
         activation=MoEActivation.SILU,
         device=device,
         routing_method=RoutingMethodType.Renormalize,
         moe_parallel_config=parallel,
         in_dtype=DTYPE,
-        moe_backend="triton",
+        moe_backend="triton" if marlin is None else "marlin",
     )
-    impl = TritonExperts(moe, FUSED_MOE_UNQUANTIZED_CONFIG)
+    if marlin is None:
+        impl = TritonExperts(moe, FUSED_MOE_UNQUANTIZED_CONFIG)
+    else:
+        from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
+            MarlinExperts,
+        )
+
+        impl = MarlinExperts(moe, marlin)
     if policy == BASE:
-        pf = MoEPrepareAndFinalizeNaiveDPEPModular(False, 4)
+        pf = MoEPrepareAndFinalizeNaiveDPEPModular(False, peers)
     else:
         pf = SparseTokenPrepareAndFinalize(
             policy,
             "bench",
+            ep_size=peers,
             slots=slots,
             calibration=args.calibration,
             relaxed=args.relaxed,
@@ -145,20 +173,25 @@ def run(args, rank, config, device):
     hidden, intermediate, experts = (4096, 2048, 64)
     if args.suite == "replay":
         hidden, intermediate, experts = 2048, 512, 256
-    elif args.suite != "matrix":
+    elif args.suite not in ("matrix", "token"):
         hidden, intermediate = 256, 128
+    peers = config.parallel_config.data_parallel_size
     torch.manual_seed(args.seed + rank)
     w1 = (
         torch.randn(
-            (experts // 4, 2 * intermediate, hidden), device=device, dtype=DTYPE
+            (experts // peers, 2 * intermediate, hidden), device=device, dtype=DTYPE
         )
         * 0.02
     )
     w2 = (
-        torch.randn((experts // 4, hidden, intermediate), device=device, dtype=DTYPE)
+        torch.randn(
+            (experts // peers, hidden, intermediate), device=device, dtype=DTYPE
+        )
         * 0.02
     )
-    expert_map = determine_expert_map(4, rank, experts)[1].to(device)
+    expert_map = determine_expert_map(peers, rank, experts)[1]
+    assert expert_map is not None
+    expert_map = expert_map.to(device)
     kernels = {}
     out_file = args.output / f"rank{rank}.csv"
     writer = None
@@ -184,7 +217,7 @@ def run(args, rank, config, device):
                 set_forward_context(None, config, n, counts),
                 get_forward_context().dp_metadata.sp_local_sizes(1, use_ep=True),
             ):
-                for slots in [1, 2] if args.suite == "matrix" else [2]:
+                for slots in [1, 2] if args.suite in ("matrix", "token") else [2]:
                     modes = (BASE, "sparse_auto") if args.calibration else BACKENDS
                     for mode in modes:
                         key = (k, mode, slots)
@@ -235,7 +268,7 @@ def run(args, rank, config, device):
                             stats = getattr(pf, "stats", {})
                             actual = plan.backend if plan else BASE
                             rows = (
-                                sum(sizes) * 3
+                                sum(sizes) * (peers - 1)
                                 if plan is None
                                 else sum(
                                     sum(row) - row[j]
@@ -257,14 +290,14 @@ def run(args, rank, config, device):
                                 us=us,
                                 bad=bad,
                                 max_abs=err,
-                                active=sum(plan.active_rank_mask) if plan else 4,
+                                active=sum(plan.active_rank_mask) if plan else peers,
                                 reason=plan.fallback_reason
                                 if plan
                                 else stats.get("fallback_reason", ""),
                                 dispatch_rows=rows,
                                 dispatch_bytes=rows
                                 * (2 * hidden + 8 * k + (8 if actual != BASE else 0)),
-                                combine_rows=3 * sum(sizes),
+                                combine_rows=(peers - 1) * sum(sizes),
                                 analysis_us=stats.get("analysis_us", 0),
                                 metadata_us=stats.get("metadata_us", 0),
                                 host_wait_us=stats.get("host_wait_us", 0),
@@ -285,7 +318,7 @@ def run(args, rank, config, device):
 
 def main(worker=run):
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite", choices=["matrix", "stress", "replay"])
+    parser.add_argument("suite", choices=["matrix", "stress", "replay", "token"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=31415)
     parser.add_argument("--steps", type=int, default=1000)
@@ -293,17 +326,23 @@ def main(worker=run):
     parser.add_argument("--replay", type=Path, default=Path("results/trace-token"))
     parser.add_argument("--relaxed", action="store_true")
     parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--topk", type=int, nargs="+", default=[1, 2, 8])
+    parser.add_argument("--rows", type=int, nargs="+", default=[128, 512])
+    parser.add_argument("--shapes", nargs="+", default=["uniform", "local", "cross"])
     args = parser.parse_args()
     if args.calibration:
         args.calibration = json.loads(args.calibration.read_text())
     args.output.mkdir(parents=True, exist_ok=True)
     rank = int(os.environ["RANK"])
+    world_size = int(os.environ["WORLD_SIZE"])
+    if world_size != 4 and not (world_size == 8 and args.suite == "token"):
+        raise ValueError("Expected four workers or eight for token")
     device = torch.device("cuda", rank)
     torch.accelerator.set_device_index(rank)
     pc = ParallelConfig(
-        data_parallel_size=4,
+        data_parallel_size=world_size,
         data_parallel_rank=rank,
-        data_parallel_size_local=4,
+        data_parallel_size_local=world_size,
         enable_expert_parallel=True,
         distributed_executor_backend="external_launcher",
         all2all_backend="allgather_reducescatter",
@@ -311,7 +350,7 @@ def main(worker=run):
     config = VllmConfig(parallel_config=pc)
     with set_current_vllm_config(config):
         init_distributed_environment(
-            4, rank, local_rank=rank, timeout=timedelta(seconds=120)
+            world_size, rank, local_rank=rank, timeout=timedelta(seconds=120)
         )
         initialize_model_parallel()
         init_workspace_manager(device)

@@ -6,6 +6,9 @@ uniformly across DP ranks."""
 
 from unittest import mock
 
+import pytest
+
+from vllm.config import ParallelConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu import dp_utils
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -48,6 +51,47 @@ def test_skip_drafts_requires_all_ranks():
     assert not _run_sync(True, False)
     assert not _run_sync(False, True)
     assert not _run_sync(False, False)
+
+
+@pytest.mark.parametrize(
+    "phases, expected",
+    [
+        ([None] * 8, 0),
+        ([None] * 7 + [True], 0),
+        ([False, True] + [None] * 6, 0),
+        ([None] * 7 + [False], 1),
+        ([False, False] + [None] * 6, 2),
+    ],
+)
+def test_decode_agreement_excludes_prefill_and_dummy_rows(phases, expected):
+    """All ranks have one physical row, even for a one-token prompt."""
+    config = ParallelConfig()
+    config.all2all_backend = "token_sparse"
+
+    def reduce_votes(tensor):
+        for peer, phase in enumerate(phases):
+            if peer != rank:
+                tensor[0, peer] = 1
+                tensor[5, peer] = 1
+                tensor[7, peer] = 0 if phase is None else (-1 if phase else 1)
+
+    with mock.patch.object(dp_utils, "get_dp_group") as group:
+        group.return_value.cpu_all_reduce_ = reduce_votes
+        for rank, phase in enumerate(phases):
+            _, sync = dp_utils.dispatch_cg_and_sync_dp(
+                cudagraph_manager=None,
+                num_reqs=1,
+                num_tokens=1,
+                uniform_token_count=1,
+                dp_size=8,
+                dp_rank=rank,
+                need_eager=True,
+                parallel_config=config,
+                has_prefill=phase,
+            )
+            assert sync is not None
+            assert sync.num_decode_tokens == expected
+            assert sync.num_tokens_across_dp.tolist() == [1] * 8
 
 
 def test_dispatch_dp1_returns_no_sync():

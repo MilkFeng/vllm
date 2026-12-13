@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Four GPU regression for sparse dispatch, empty ranks and round consistency."""
+"""GPU regression for sparse dispatch, empty ranks and round consistency."""
 
 import hashlib
 import json
@@ -111,6 +111,71 @@ def check_transport(args, rank, config, device):
                     assert torch.equal(
                         result.view(torch.int16), reference.view(torch.int16)
                     )
+
+
+def check_token_prefill(args, rank, config, device):
+    """Reuse one EP8 mailbox across layers, changing sources and native steps."""
+    import torch
+
+    from bench.micro_ep import (
+        BASE,
+        DTYPE,
+        build,
+        determine_expert_map,
+        get_forward_context,
+        set_forward_context,
+    )
+    from vllm.model_executor.layers.fused_moe.config import fp8_w8a16_moe_quant_config
+    from vllm.model_executor.layers.fused_moe.prepare_finalize.token_ep8 import (
+        TokenPrefillEP8,
+    )
+
+    torch.manual_seed(args.seed + rank)
+    scales = torch.ones(32, device=device)
+    quant = fp8_w8a16_moe_quant_config(scales, scales, block_shape=[128, 128])
+    kernel = build(config, rank, device, 2048, 512, 256, 8, BASE, 1, args, marlin=quant)
+    expert_map = determine_expert_map(8, rank, 256)[1].to(device)
+    layers = [TokenPrefillEP8(str(i)) for i in range(2)]
+    for layer in layers:
+        layer.post_init_setup(kernel.fused_experts)
+    mismatches = torch.zeros((), dtype=torch.int64, device=device)
+    for step in range(args.steps):
+        sizes = (
+            [504] * 8,
+            [128, 1, 2, 129, 1, 1, 3, 1],
+            [1] * 8,
+            [1, 1, 1, 1, 1, 1, 1, 256],
+            [512] * 8,
+        )[step % 5]
+        shift = step % 8
+        sizes = sizes[shift:] + sizes[:shift]
+        n = sizes[rank]
+        x = torch.randn((n, 2048), dtype=DTYPE, device=device)
+        weights = torch.rand((n, 8), device=device)
+        ids = torch.randint(256, (n, 8), dtype=torch.int32, device=device)
+        if n == 1:
+            ids.fill_(-1)
+        elif step % 3 == 0:
+            ids.copy_(torch.arange(8, device=device) + rank * 32)
+        elif step % 3 == 1:
+            ids.copy_(torch.arange(8, device=device) * 32)
+        inputs = (x, weights, ids, 256, expert_map, False, quant)
+        with (
+            set_forward_context(None, config, n, torch.tensor(sizes)),
+            get_forward_context().dp_metadata.sp_local_sizes(1, use_ep=True),
+        ):
+            ref, _, _, ri, rw = kernel.prepare_finalize.prepare(*inputs)
+            actual, _, _, ai, aw = layers[step % 2].prepare(*inputs)
+            if max(sizes) >= 128:
+                hit = (ri // 32 == rank).any(dim=1)
+                ref.masked_fill_(~hit[:, None], 0)
+            mismatches += (ref.view(torch.int16) != actual.view(torch.int16)).sum()
+            mismatches += (ri != ai).sum() + (rw != aw).sum()
+    hits = sum(layer.hits for layer in layers)
+    assert int(mismatches) == 0 and hits == args.steps - (args.steps + 2) // 5
+    report = dict(rank=rank, steps=args.steps, hits=hits, errors=int(mismatches))
+    (args.output / f"prefill{rank}.json").write_text(json.dumps(report))
+    print(f"EP8 checked {report}", flush=True)
 
 
 def worker(args, rank, config, device):
@@ -239,4 +304,4 @@ def test_four_rank_sequence(tmp_path):
 if __name__ == "__main__":
     from bench.micro_ep import main
 
-    main(worker)
+    main(check_token_prefill if int(os.environ["WORLD_SIZE"]) == 8 else worker)
