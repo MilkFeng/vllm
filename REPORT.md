@@ -77,6 +77,60 @@ export HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1 OMP_NUM_THREADS=1 TORCH_NCCL_ASYNC
 .venv/bin/python bench/run_ep.py prefill-repeat-awarm token_sparse --ep 8 --count 8 --length 8 --concurrency 4 8 4 8 --seed 42 --relaxed --min-token-rows 128
 ```
 
+## 八卡仅在 Decode 启用 Feature B
+
+8×RTX PRO 5000，EP=DP=8，TP=1，本地 Qwen4-35B-A3B-FP8，Marlin W8A16，BF16 激活，模型级 eager。原生和上一版复用已有结果。本次只启动新版服务，按同一顺序向 0 至 7 卡各发一条 ShareGPT 请求，单并发，每条生成 16 个 Token。下表包含全部 8 条配对请求。
+
+| 路径 | TTFT P50 ms | TPOT P50 / P95 ms | 请求总延迟 P50 ms |
+| --- | ---: | ---: | ---: |
+| 原生 AG/RS | 251.55 | 115.32 / 120.81 | 1983.98 |
+| 上一版 B + Marlin 局部图 | 271.78 | 105.11 / 111.52 | 1855.04 |
+| 仅 Decode 启用 B + Marlin 局部图 | 259.75 | 106.26 / 112.08 | 1851.24 |
+
+在已有 DP 同步中汇总真实 Prefill 标记。八卡仅在全组有一个真实 Decode Token 时进入 B。Prefill、混合批、全空或多 Token 直接使用原生模块。40 层均在前两次 Decode 调度中命中过 IPC。首次 BF16 归约顺序和局部图回放检查通过。
+
+8/8 条 TTFT 低于上一版，P50 下降 12.03 ms，仍高于原生 8.20 ms。剔除两侧第一条后，原生和新版 TTFT P50 分别为 251.12 和 257.83 ms。新版 TPOT P50 比上一版增加 1.09%，比原生降低 7.86%，请求总延迟 P50 比原生降低 6.69%。局部图也贡献了 Decode 收益。分次运行的小样本无法量化调度本身的耗时。
+
+与原生相比，首 Token ID 一致 8/8，完整序列一致 5/8，完整 logprobs 一致 4/8。来源 0、3、7 的生成结果分别在第 2、5、3 个 Token 首次分歧。这三条的首 Token logprob 在原生 Prefill 分支就有差异，起因待定位。全模型逐位一致性尚未通过。8 条请求均成功完成，服务随后以 abort 模式关闭，部分 worker 在 dummy forward 中记录了 Gloo 对端断开。已确认测试 GPU 进程退出。
+
+[配对统计](results/pro5000-ep8/decodeonly-paired.json) · [逐请求 CSV](results/pro5000-ep8/decodeonly-active_rank_sparse/requests.csv)
+
+```bash
+export HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1 OMP_NUM_THREADS=1 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+.venv/bin/python bench/run_ep.py pro5000-ep8/repeat-decodeonly baseline active_rank_sparse --ep 8 --count 8 --offset 16 --length 16 --concurrency 1 --seed 42
+```
+
+## RTX PRO 5000 八卡单并发 Decode 优化
+
+沿用上轮八卡 Qwen4-35B-A3B-FP8 服务和相同 8 条 ShareGPT 请求，每条生成 16 个 Token。仅本次优化版本重新启动服务。每列分位数按 8 个请求统计，TPOT 为单个请求首次和末次 Token 到达的时间差除以 15。
+
+| 路径 | TPOT P50 / P95 ms | TTFT P50 ms | 请求延迟 P50 ms | 两端均去首条后生成 token/s |
+| --- | ---: | ---: | ---: | ---: |
+| 上轮原生 AG/RS | 115.32 / 120.81 | 251.55 | 1983.98 | 7.99 |
+| 上轮强制 B | 121.57 / 125.47 | 277.40 | 2112.73 | 7.58 |
+| B + 合并提交 + Marlin 局部图回放 | 105.11 / 111.52 | 271.78 | 1855.04 | 8.58 |
+
+优化版 8/8 条 TPOT 低于原生，P50 较原生下降 8.85%，较旧 B 下降 13.53%。TTFT P50 较原生增加 20.24 ms。包含全部请求时，三组按生成数除以总请求延迟分别为 7.32、7.57 和 8.55 token/s。原生首条 TTFT 达到 1728 ms，表中吞吐额外给出对称剔除首条后的结果。
+
+此次收益来自两项改动的合计。无 trace 的正常路径在一次 C++ 调用中完成路由交换、校验和 IPC 发送，仍需等待 metadata。Marlin 在固定的八行输入上录制本地专家计算并回放，未命中专家的 Rank 跳过计算。40 层都有 IPC 命中记录。首次回放对同一层输入比较 eager 和图输出的 BF16 位模式，失败则退回 eager。服务保持模型级 eager，原生对照采用原有 AG/RS 和 eager 专家。此次未单独量化两项改动各自的贡献。
+
+优化版与原生的生成序列有 6/8 条完全相同，logprobs 有 3/8 条完全相同。全模型逐位等价和多并发收益有待验证。实验使用 `active_rank_sparse` 显式开启。
+
+[配对汇总](results/pro5000-ep8/graph-paired.json) · [请求数据](results/pro5000-ep8/graph-active_rank_sparse/requests.csv)
+
+## RTX PRO 5000 八卡首次实测
+
+实验分支 `exp/pro5000-ep8` 基于 `6aa8fc0`。8×RTX PRO 5000 72GB Blackwell，PHB，56 个有向卡对均支持 P2P。EP=DP=8、TP=1、eager、本地 Qwen4-35B-A3B-FP8、Marlin W8A16。八卡 B 单独适配每卡物理一行且全组只有一个有效来源的 Decode，按 mask 用 CUDA IPC 分发和回收，按实测 BF16 顺序归约。40 层均记录过 IPC 命中。多来源、全活跃和尺寸不匹配的轮次回退 AG/RS。
+
+为缩短租用时间，仅取两端相同的前 8 条单并发 ShareGPT 请求，每张卡轮流作为来源，温度 0，每条输出 16 个 Token。原生与强制 B 的 TPOT P50 为 115.32 和 121.57 ms，B 慢 5.42%，8 对中 1 对更快。TTFT P50 为 251.55 和 277.40 ms。原生第一条 TTFT 为 1728 ms，全 8 条按输出数除以请求延迟之和，分别为 7.32 和 7.57 token/s。两边同时剔除第一条后为 7.99 和 7.58 token/s。生成序列完全相同 5/8，logprobs 完全相同 3/8，八卡全模型逐位等价待验证。建议默认保留原生。
+
+[配对统计](results/pro5000-ep8/paired.json) · [原生](results/pro5000-ep8/pair-baseline/requests.csv) · [强制 B](results/pro5000-ep8/pair-active_rank_sparse/requests.csv)
+
+```bash
+export HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1 OMP_NUM_THREADS=1 TORCH_NCCL_ASYNC_ERROR_HANDLING=1
+.venv/bin/python bench/run_ep.py pro5000-ep8/rerun baseline active_rank_sparse --ep 8 --count 8 --offset 16 --length 16 --concurrency 1 --seed 42
+```
+
 ## 四卡实验总结与八卡交接
 
 本次在 `feat/rank-sparse` 上完成 Feature B，继承 `feat/token-sparse` 的 `8cad1cc`。基线源码为 vLLM `fcdb8ddb8c0ef6007ed7740611302387bde3d7c6`。单机 4×A100-SXM4-40GB，卡间 PHB，EP=DP=4，TP=1，eager。真实请求只使用本地 Qwen4-35B-A3B-FP8、Marlin W8A16 和 BF16 激活。

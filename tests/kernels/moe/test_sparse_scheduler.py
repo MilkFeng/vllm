@@ -169,6 +169,19 @@ def test_calibration_and_residence(policy, rows):
     assert scheduler.plan(*inputs).backend == BASE
 
 
+def test_prefill_disables_rank_scheduling_but_allows_token_sparsity():
+    costs = dict(
+        p50_us=5, p95_us=7, baseline_p50_us=10, baseline_p95_us=13, switch_us=1
+    )
+    cfg = dict(min_bytes=1, min_residence=1, paths={BOTH: costs, TOKEN: costs})
+    scheduler = SparseMoEScheduler(AUTO, calibration=cfg)
+    inputs = metadata([[[16, 17]], [], [], []])
+    assert scheduler.plan(*inputs).backend == BASE
+    assert scheduler.plan(*inputs).backend == BOTH
+    assert scheduler.plan(*inputs, allow_active=False).backend == TOKEN
+    assert scheduler.plan(*inputs).backend == BOTH
+
+
 def test_independent_batch_windows():
     costs = dict(
         p50_us=5, p95_us=7, baseline_p50_us=10, baseline_p95_us=13, switch_us=1

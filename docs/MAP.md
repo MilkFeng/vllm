@@ -27,3 +27,7 @@
 ## 八卡 Feature A 的共享内存入口
 
 `all2all_utils.py::maybe_make_prepare_finalize` 在显式开启共享内存与放宽精度时选择 `prepare_finalize/token_ep8.py::TokenPrefillEP8`。其 `prepare` 调用 `token_ep8.cu::prefill_pull8` 完成 GPU 握手、来源写入及按目标读取。专家和 Combine 复用原生模块。`bench/prefill_ab.py` 通过本机测试服务的 `bench/token_ab.py::TokenWorker` 在请求轮次之间进行原生、A 和影子模式切换。
+
+## 仅 Decode 的 B 入口
+
+`vllm/v1/worker/gpu/model_runner.py::gather_batch_req_state` 从 CPU 请求状态识别真实 Prefill。`gpu/dp_utils.py::sync_cudagraph_and_dp_padding` 在原有批次同步中汇总，`forward_context.py::DPMetadata.num_decode_tokens` 将结果共享给所有层。`prepare_finalize/sparse.py::DecodeOnlyImpl.apply` 直接调用原生模块或进入 B。八卡使用 `prepare_finalize/decode_ep8.py::ActiveDecodeEP8` 与 `DecodeGraphImpl`，动态通信位于 `prepare_finalize/active_decode.cu`，局部图只回放专家计算。

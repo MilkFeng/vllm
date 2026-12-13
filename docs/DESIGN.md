@@ -16,6 +16,12 @@
 
 每轮进入时全组用系统作用域的 release/acquire 交换轮次，校验层名和行数签名。各源按全组前缀偏移写入 ID 和权重，只有存在远端专家的 Token 写入激活。发布完成后，目标以每行的 Rank mask 决定按需读取、直接使用本地输入或填零。保留全局 M、原 ID 和 k 顺序，复用原生 Marlin 与 ReduceScatter。下一轮进入握手保护共享区复用。异常签名、非法 ID 和超时触发整批失败。计时和逐层同输入校验分别运行。
 
+### 真实服务中仅在 Decode 启用 B
+
+启用实验后端时，GPU Model Runner 将请求状态中的 `has_prefill` 随现有 DP CPU AllReduce 传递。每个 Rank 多贡献一个 int32，dummy 为 0，含任一 Prefill 请求为 -1，纯 Decode 为实际 Token 数。任一负值即否决整组的 B，覆盖单 Token 提示词、分块 Prefill 的尾行和混合批。全空、缺少阶段共识或跳过 DP 同步时也禁用 B。四卡自动策略仍可根据校准结果为 Prefill 选择 A。
+
+`DecodeOnlyImpl.apply` 在稀疏调度前读取全组决定，原生分支复用同一套专家权重和 vLLM 的 AG/RS 模块，跳过 B 的计划、IPC、局部图和事件。B 的 step_id 只计算进入稀疏调度的轮次。八卡限整组一个真实 Decode Token，七个 dummy Rank 仍可能接收远端专家任务。各层再核验物理行数、路由和 BF16 归约顺序。全活跃时回退原生。
+
 ## 路由与行身份
 
 每层每批 `prepare` 调用一次 `analyze_routes` 和一次 `SparseMoEScheduler.plan`。对每个 `(src,t,k)` 保存全局 ID、权重、目标 `d=id//(E/4)`、本地 assignment `t*K+k` 和该目标包中的唯一行号。-1 是空槽。其他越界值触发全组终止。GPU 用一个 Triton program 计算掩码、计数、直方图和两个前缀和，覆盖连续输入、T≤1024、K=1/2/8。其他形状用 PyTorch 张量操作。测试逐项核对 CPU 和 GPU 结果。

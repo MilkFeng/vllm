@@ -63,10 +63,11 @@ def test_skip_drafts_requires_all_ranks():
         ([False, False] + [None] * 6, 2),
     ],
 )
-def test_decode_agreement_excludes_prefill_and_dummy_rows(phases, expected):
+@pytest.mark.parametrize("backend", ["token_sparse", "active_rank_sparse"])
+def test_decode_agreement_excludes_prefill_and_dummy_rows(phases, expected, backend):
     """All ranks have one physical row, even for a one-token prompt."""
     config = ParallelConfig()
-    config.all2all_backend = "token_sparse"
+    config.all2all_backend = backend
 
     def reduce_votes(tensor):
         for peer, phase in enumerate(phases):

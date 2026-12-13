@@ -154,7 +154,7 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
             config.data_parallel_size != 4
             and not (
                 config.data_parallel_size == 8
-                and requested == "token_sparse"
+                and requested in ("active_rank_sparse", "token_sparse")
             )
         )
         or config.tensor_parallel_size != 1
@@ -393,7 +393,7 @@ class ParallelConfig:
     - "baseline": Alias for allgather_reducescatter
     - "token_sparse", "active_rank_sparse", "token_sparse_active_rank": Experimental
       eager EP=DP=4 BF16 point-to-point dispatch policies. The standalone
-      token backend also supports EP=DP=8.
+      token and active rank backends also support EP=DP=8.
     - "sparse_auto": Select an experimental policy using calibration data
     - "allgather_reducescatter": All2all based on allgather and reducescatter
     - "alltoall_batched": All2all based on all_to_all_single, routing each

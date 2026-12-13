@@ -79,7 +79,26 @@ def _exchange(sends, receives, counts):
             work.wait()
 
 
+class DecodeOnlyImpl(FusedMoEKernelModularImpl):
+    """Choose a complete native or sparse call using the shared DP decision."""
+
+    def __init__(self, prepare_finalize, fused_experts):
+        super().__init__(prepare_finalize, fused_experts)
+        self.ep_size = prepare_finalize.num_dispatchers()
+        native = MoEPrepareAndFinalizeNaiveDPEPModular(num_dispatchers=self.ep_size)
+        self.native_impl = FusedMoEKernelModularImpl(native, fused_experts)
+
+    def apply(self, *args, **kwargs):
+        metadata = get_forward_context().dp_metadata
+        count = metadata.num_decode_tokens if metadata else 0
+        if not count or (self.ep_size == 8 and count != 1):
+            return self.native_impl.apply(*args, **kwargs)
+        return super().apply(*args, **kwargs)
+
+
 class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
+    modular_impl = FusedMoEKernelModularImpl
+
     def __init__(
         self,
         backend,
@@ -403,6 +422,7 @@ class SparseTokenPrepareAndFinalize(MoEPrepareAndFinalizeNaiveDPEPModular):
                 h,
                 reason,
                 trio_ready=trio_ready,
+                allow_active=metadata.num_decode_tokens > 0,
             )
             self.previous_plan = (
                 plan if short and plan.backend == ACTIVE and not plan.switched else None

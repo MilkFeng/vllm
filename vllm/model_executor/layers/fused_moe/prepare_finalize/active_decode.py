@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""EP4 decode metadata and direct transfers for a single source and two peers."""
+"""Decode metadata and direct transfers for EP4 and EP8."""
 
 import ctypes
 import weakref
@@ -60,22 +60,38 @@ def decode_exchange():
         lib.dispatch_trio.restype = ctypes.c_char_p
         lib.combine_trio.argtypes = prefix + [ctypes.c_int] + [ctypes.c_void_p] * 2
         lib.combine_trio.restype = ctypes.c_char_p
+        lib.wide_size.restype = ctypes.c_size_t
+        base = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
+        lib.exchange8.argtypes = (
+            base + [ctypes.c_uint64, ctypes.c_int] + [ctypes.c_void_p] * 2
+        )
+        lib.exchange8.restype = ctypes.c_char_p
+        lib.send8.argtypes = base + [ctypes.c_int] * 3 + [ctypes.c_void_p] * 6
+        lib.send8.restype = ctypes.c_char_p
+        lib.prepare8.argtypes = (
+            base
+            + [ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int]
+            + [ctypes.c_void_p] * 7
+        )
+        lib.prepare8.restype = ctypes.c_char_p
+        lib.return8.argtypes = base + [ctypes.c_int] * 3 + [ctypes.c_void_p] * 2
+        lib.return8.restype = ctypes.c_char_p
         return lib
     except (ImportError, RuntimeError, OSError, AttributeError) as exc:
         logger.warning_once("EP decode extension unavailable, using torch: %s", exc)
         return None
 
 
-class TrioDecode:
-    """Single-token EP4 dispatch with two remote destinations."""
+class DecodeBuffers:
+    """Single-token padded expert inputs and per-layer peer mailboxes."""
 
-    def __init__(self, x, ids, weights):
+    def __init__(self, x, ids, weights, size=4):
         self.plans = {}
-        self.x = x.new_empty((4, 2048))
-        self.ids = ids.new_empty((4, 8))
-        self.weights = weights.new_empty((4, 8))
+        self.x = x.new_empty((size, 2048))
+        self.ids = ids.new_empty((size, 8))
+        self.weights = weights.new_empty((size, 8))
         self.layout = (self.x.data_ptr(), self.ids.data_ptr(), self.weights.data_ptr())
-        self.boxes = (ctypes.c_void_p * 4)()
+        self.boxes = (ctypes.c_void_p * size)()
         self.round = 0
 
     @torch.inference_mode(False)
@@ -85,12 +101,13 @@ class TrioDecode:
         rank = group.rank_in_group
         handle = None
         try:
-            ptr, handle = ops.allocate_shared_buffer_and_handle(native.mailbox_size())
+            size = native.wide_size() if len(self.boxes) == 8 else native.mailbox_size()
+            ptr, handle = ops.allocate_shared_buffer_and_handle(size)
             self.boxes[rank] = ptr
             weakref.finalize(self, ops.free_shared_buffer, ptr)
         except (RuntimeError, AttributeError) as exc:
             logger.warning_once("EP decode allocation unavailable: %s", exc)
-        handles: list[torch.Tensor | None] = [None] * 4
+        handles: list[torch.Tensor | None] = [None] * len(self.boxes)
         dist.all_gather_object(handles, handle, group.cpu_group)
         if any(h is None for h in handles):
             return False
@@ -105,6 +122,10 @@ class TrioDecode:
             logger.warning_once("EP peer access unavailable: %s", exc)
             return False
         return True
+
+
+class TrioDecode(DecodeBuffers):
+    """Single-token EP4 dispatch with two remote destinations."""
 
     def probe(self, group, combine_input):
         # Cancellation exposes both the last addend and BF16 intermediate

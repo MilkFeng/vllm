@@ -1,0 +1,43 @@
+{
+  "baseline": {
+    "ttft_ms": [
+      251.54894999997168,
+      1224.8085689999918
+    ],
+    "tpot_ms": [
+      115.31939146666824,
+      120.80804993666561
+    ],
+    "latency_ms": [
+      1983.9755920000357,
+      2997.5950846999913
+    ],
+    "output_tokens_per_sum_latency_s": 7.323930702837365,
+    "output_tokens_per_sum_latency_s_skip_first": 7.991292015809467
+  },
+  "active_rank_sparse": {
+    "ttft_ms": [
+      277.3954044999982,
+      308.4137515999373
+    ],
+    "tpot_ms": [
+      121.56666543333282,
+      125.47271955000004
+    ],
+    "latency_ms": [
+      2112.7282145000095,
+      2158.120235899969
+    ],
+    "output_tokens_per_sum_latency_s": 7.568120290211851,
+    "output_tokens_per_sum_latency_s_skip_first": 7.577489303200606
+  },
+  "same_tokens": 5,
+  "same_logprobs": 3,
+  "tpot_wins": 1,
+  "samples": 8,
+  "tpot_reduction_pct": -5.4173664005765065,
+  "percentiles": [
+    50,
+    95
+  ]
+}

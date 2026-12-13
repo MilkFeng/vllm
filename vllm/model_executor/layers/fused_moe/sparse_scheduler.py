@@ -3,6 +3,7 @@
 """Per-layer eager scheduling for expert parallelism."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from math import isfinite
 
 import torch
@@ -288,6 +289,7 @@ class SparseMoEScheduler:
         unsupported=None,
         *,
         trio_ready=False,
+        allow_active=True,
     ):
         peers = len(sizes)
         if len(summaries) != peers or not (
@@ -334,7 +336,8 @@ class SparseMoEScheduler:
             )
             active_cfg = cfg.get("paths", {}).get(ACTIVE, {})
             use_active = (
-                self.matches(ACTIVE, sizes, hidden)
+                allow_active
+                and self.matches(ACTIVE, sizes, hidden)
                 and sum(active) <= min(EP - 1, active_cfg.get("max_active", EP - 1))
                 and peak_recv <= cfg.get("max_recv", 2048)
             )
@@ -407,6 +410,44 @@ class SparseMoEScheduler:
             padding,
             history,
             switched,
+        )
+
+    @staticmethod
+    @lru_cache(maxsize=4096)
+    def decode8(masks, previous, reason, slots):
+        send = tuple(tuple((m >> i) & 1 for i in range(8)) for m in masks)
+        recv = tuple(zip(*send))
+        outgoing = tuple(map(bool, masks))
+        incoming = tuple(map(any, recv))
+        active = tuple(a or b for a, b in zip(outgoing, incoming))
+        degrees = [m.bit_count() for m in masks]
+        remote = [sum(row) - row[i] for i, row in enumerate(send)]
+        if not reason:
+            if all(active):
+                reason = "all_active"
+            elif sum(outgoing) != 1:
+                reason = "not_single_source"
+        policy = BASE if reason else ACTIVE
+        return SparseMoEPlan(
+            policy,
+            "gather" if reason else "decode_ep8",
+            active,
+            tuple(tuple(map(bool, row)) for row in send),
+            "dual" if slots == 2 else "single",
+            "exact",
+            reason,
+            send,
+            recv,
+            outgoing,
+            incoming,
+            ((1,) * 8,) * 8 if reason else send,
+            tuple(degrees.count(d) for d in range(9)),
+            max(remote),
+            max(sum(row) - row[i] for i, row in enumerate(recv)),
+            sum(remote) / max(1, 7 * sum(outgoing)),
+            0,
+            {},
+            policy != previous,
         )
 
     @staticmethod

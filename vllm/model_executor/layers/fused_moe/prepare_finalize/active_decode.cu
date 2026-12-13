@@ -291,3 +291,172 @@ extern "C" const char* combine_trio(cudaStream_t stream, uint64_t step, int src,
   auto status = cudaGetLastError();
   return status == cudaSuccess ? nullptr : cudaGetErrorString(status);
 }
+
+namespace {
+constexpr int kWide = 8;
+
+struct alignas(128) WideBox {
+  uint64_t route[2][kWide];
+  uint64_t epoch[2][kWide];
+  Token token;
+  uint64_t ready;
+  __nv_bfloat16 result[kWide][kHidden];
+  uint64_t done[kWide];
+};
+
+struct WidePeers {
+  WideBox* box[kWide];
+};
+
+// Each source publishes a signature and one destination mask. A null input
+// advertises an unsupported shape and forces all peers onto the native path.
+__global__ void routes8(WidePeers peers, uint64_t round, uint64_t signature,
+                        int rank, const int32_t* ids, uint64_t* host) {
+  int lane = threadIdx.x;
+  unsigned bits = 0;
+  if (!ids) {
+    bits = 256;
+  } else if (lane < kTop) {
+    int id = ids[lane];
+    bits = id == -1 ? 0 : (unsigned(id) < 256 ? 1u << (id / 32) : 512u);
+  }
+  unsigned mask = __reduce_or_sync(kWarp, bits);
+  int slot = round & 1;
+  if (lane < kWide) {
+    auto* remote = peers.box[lane];
+    remote->route[slot][rank] = (signature << 32) | mask;
+    asm volatile("st.release.sys.global.u64 [%0], %1;"
+                 : : "l"(&remote->epoch[slot][rank]), "l"(round) : "memory");
+  }
+  auto* local = peers.box[rank];
+  for (int r = 0; r < kWide; ++r) await_step(&local->epoch[slot][r], round);
+  if (lane < kWide) host[lane] = local->route[slot][lane];
+}
+
+__global__ void dispatch8(WidePeers peers, uint64_t step, int src, int rank,
+                          unsigned mask, const __nv_bfloat16* x,
+                          const int32_t* ids, const float* weights,
+                          __nv_bfloat16* out, int32_t* out_ids, float* out_w) {
+  auto* local = peers.box[rank];
+  if (rank != src) await_step(&local->ready, step);
+  for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+    auto v = rank == src ? x[i] : local->token.x[i];
+    if (rank == src) {
+      for (int r = 0; r < kWide; ++r)
+        if (r != src && (mask & (1u << r))) peers.box[r]->token.x[i] = v;
+    }
+    for (int r = 0; r < kWide; ++r)
+      out[r*kHidden+i] = r == src ? v : __float2bfloat16(0.f);
+  }
+  int i = threadIdx.x;
+  if (i < kTop) {
+    int id = rank == src ? ids[i] : local->token.ids[i];
+    float w = rank == src ? weights[i] : local->token.weights[i];
+    if (rank == src) {
+      for (int r = 0; r < kWide; ++r) {
+        if (r != src && (mask & (1u << r))) {
+          peers.box[r]->token.ids[i] = id;
+          peers.box[r]->token.weights[i] = w;
+        }
+      }
+    }
+    for (int r = 0; r < kWide; ++r) {
+      out_ids[r*kTop+i] = r == src ? id : -1;
+      out_w[r*kTop+i] = r == src ? w : 0.f;
+    }
+  }
+  if (rank == src) {
+    for (int r = 0; r < kWide; ++r)
+      if (r != src && (mask & (1u << r))) publish(&peers.box[r]->ready, step);
+  }
+}
+
+__global__ void combine8(WideBox* box, uint64_t step, int src, int rank,
+                         unsigned mask, const __nv_bfloat16* partial,
+                         __nv_bfloat16* out) {
+  if (rank != src) {
+    for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+      box->result[rank][i] = partial[src*kHidden+i];
+      out[i] = __float2bfloat16(0.f);
+    }
+    publish(&box->done[rank], step);
+    return;
+  }
+  for (int r = 0; r < kWide; ++r)
+    if (r != src && (mask & (1u << r))) await_step(&box->done[r], step);
+  for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+    // Reproduce the qualified BF16 ring, including zero contributions.
+    __nv_bfloat16 sum = __float2bfloat16(0.f);
+    for (int j = 1; j <= kWide; ++j) {
+      int r = (src+j) % kWide;
+      __nv_bfloat16 v = __float2bfloat16(0.f);
+      if (mask & (1u << r))
+        v = r == src ? partial[src*kHidden+i] : box->result[r][i];
+      sum = __hadd(sum, v);
+    }
+    out[i] = sum;
+  }
+}
+} // namespace
+
+extern "C" size_t wide_size() { return sizeof(WideBox); }
+
+extern "C" const char* exchange8(cudaStream_t stream, void** boxes, uint64_t round,
+                                 uint64_t signature, int rank, const int32_t* ids,
+                                 uint64_t* host) {
+  WidePeers peers;
+  for (int i=0; i<kWide; ++i) peers.box[i] = static_cast<WideBox*>(boxes[i]);
+  routes8<<<1,32,0,stream>>>(peers,round,signature,rank,ids,host);
+  auto status = cudaGetLastError();
+  if (status == cudaSuccess) status = cudaStreamSynchronize(stream);
+  return status == cudaSuccess ? nullptr : cudaGetErrorString(status);
+}
+
+extern "C" const char* send8(cudaStream_t stream, void** boxes, uint64_t step,
+                             int src, int rank, unsigned mask, const __nv_bfloat16* x,
+                             const int32_t* ids, const float* weights,
+                             __nv_bfloat16* out, int32_t* out_ids, float* out_w) {
+  WidePeers peers;
+  for (int i=0; i<kWide; ++i) peers.box[i] = static_cast<WideBox*>(boxes[i]);
+  dispatch8<<<1,512,0,stream>>>(peers,step,src,rank,mask,x,ids,weights,out,out_ids,out_w);
+  auto status = cudaGetLastError();
+  return status == cudaSuccess ? nullptr : cudaGetErrorString(status);
+}
+
+extern "C" const char* return8(cudaStream_t stream, void** boxes, uint64_t step,
+                               int src, int rank, unsigned mask,
+                               const __nv_bfloat16* partial, __nv_bfloat16* out) {
+  combine8<<<1,512,0,stream>>>(static_cast<WideBox*>(boxes[src]),step,src,rank,mask,partial,out);
+  auto status = cudaGetLastError();
+  return status == cudaSuccess ? nullptr : cudaGetErrorString(status);
+}
+
+// Run the same routing and transport protocol in one host call. The caller
+// still owns the native AG/RS fallback and the per-layer expert invocation.
+extern "C" const char* prepare8(
+    cudaStream_t stream, void** boxes, uint64_t round, uint64_t step,
+    uint32_t signature, int rank, const __nv_bfloat16* x, const int32_t* ids,
+    const float* weights, __nv_bfloat16* out, int32_t* out_ids, float* out_w,
+    uint64_t* host) {
+  auto error = exchange8(stream, boxes, round, signature, rank, ids, host);
+  if (error) return error;
+  int src = -1, sources = 0;
+  uint32_t mask = 0;
+  bool supported = true;
+  for (int r = 0; r < kWide; ++r) {
+    if (host[r] >> 32 != signature) return "EP8 layer or round mismatch";
+    auto bits = static_cast<uint32_t>(host[r]);
+    if (bits & 512) return "EP8 invalid expert ID";
+    if (bits & 256) supported = false;
+    if (bits) {
+      ++sources;
+      src = r;
+      mask = bits;
+    }
+  }
+  host[kWide] = 0;
+  if (!supported || sources != 1 || (mask | (1u << src)) == 255) return nullptr;
+  host[kWide] = (static_cast<uint64_t>(src) << 8) | mask;
+  if (rank != src && !(mask & (1u << rank))) return nullptr;
+  return send8(stream, boxes, step, src, rank, mask, x, ids, weights, out, out_ids, out_w);
+}

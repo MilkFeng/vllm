@@ -1,0 +1,144 @@
+{
+  "pair-baseline": {
+    "ttft_ms": [
+      251.54894999997168,
+      1224.8085689999918,
+      1627.4096210000012
+    ],
+    "tpot_ms": [
+      115.31939146666824,
+      120.80804993666561,
+      122.55630044066629
+    ],
+    "latency_ms": [
+      1983.9755920000357,
+      2997.5950846999913,
+      3368.877755340022
+    ],
+    "change_pct_ttft_ms": 3.2615934195109775,
+    "faster_ttft_ms": 4,
+    "change_pct_tpot_ms": -7.855450661681507,
+    "faster_tpot_ms": 8,
+    "change_pct_latency_ms": -6.690438760208616,
+    "faster_latency_ms": 8,
+    "median_ttft_after_first": 251.12115599995377,
+    "total_tokens_per_sum_latency_s": 7.323930702837365,
+    "same_first_token": 8,
+    "same_tokens": 5,
+    "same_logprobs": 4
+  },
+  "graph-active_rank_sparse": {
+    "ttft_ms": [
+      271.7848409999988,
+      313.37496565002994,
+      325.33391153012644
+    ],
+    "tpot_ms": [
+      105.11315879999377,
+      111.5230246433263,
+      113.1473397553212
+    ],
+    "latency_ms": [
+      1855.0365314999908,
+      1957.0121647999713,
+      1973.7269361599192
+    ],
+    "change_pct_ttft_ms": -4.426805761392383,
+    "faster_ttft_ms": 8,
+    "change_pct_tpot_ms": 1.0915614940677276,
+    "faster_tpot_ms": 3,
+    "change_pct_latency_ms": -0.2047189602855437,
+    "faster_latency_ms": 3,
+    "median_ttft_after_first": 271.3706810000076,
+    "total_tokens_per_sum_latency_s": 8.550507207189531,
+    "same_first_token": 8,
+    "same_tokens": 6,
+    "same_logprobs": 3
+  },
+  "decodeonly-active_rank_sparse": {
+    "ttft_ms": [
+      259.7534540000197,
+      287.41923205004696,
+      296.8909648100589
+    ],
+    "tpot_ms": [
+      106.26053356665275,
+      112.0841417833238,
+      112.65767800998674
+    ],
+    "latency_ms": [
+      1851.238919999787,
+      1958.76169820001,
+      1960.6234204400926
+    ],
+    "change_pct_ttft_ms": 0.0,
+    "faster_ttft_ms": 0,
+    "change_pct_tpot_ms": 0.0,
+    "faster_tpot_ms": 0,
+    "change_pct_latency_ms": 0.0,
+    "faster_latency_ms": 0,
+    "median_ttft_after_first": 257.82806600000185,
+    "total_tokens_per_sum_latency_s": 8.549860271948017,
+    "same_first_token": 8,
+    "same_tokens": 8,
+    "same_logprobs": 8
+  },
+  "first_hit_steps_by_layer": {
+    "language_model.model.layers.0.mlp.experts": "1",
+    "language_model.model.layers.1.mlp.experts": "1",
+    "language_model.model.layers.2.mlp.experts": "1",
+    "language_model.model.layers.3.mlp.experts": "1",
+    "language_model.model.layers.4.mlp.experts": "1",
+    "language_model.model.layers.5.mlp.experts": "1",
+    "language_model.model.layers.6.mlp.experts": "1",
+    "language_model.model.layers.7.mlp.experts": "1",
+    "language_model.model.layers.8.mlp.experts": "1",
+    "language_model.model.layers.9.mlp.experts": "1",
+    "language_model.model.layers.10.mlp.experts": "1",
+    "language_model.model.layers.11.mlp.experts": "1",
+    "language_model.model.layers.12.mlp.experts": "1",
+    "language_model.model.layers.13.mlp.experts": "1",
+    "language_model.model.layers.14.mlp.experts": "1",
+    "language_model.model.layers.15.mlp.experts": "1",
+    "language_model.model.layers.16.mlp.experts": "1",
+    "language_model.model.layers.17.mlp.experts": "1",
+    "language_model.model.layers.18.mlp.experts": "1",
+    "language_model.model.layers.19.mlp.experts": "1",
+    "language_model.model.layers.20.mlp.experts": "1",
+    "language_model.model.layers.21.mlp.experts": "1",
+    "language_model.model.layers.22.mlp.experts": "1",
+    "language_model.model.layers.23.mlp.experts": "1",
+    "language_model.model.layers.24.mlp.experts": "1",
+    "language_model.model.layers.25.mlp.experts": "1",
+    "language_model.model.layers.26.mlp.experts": "1",
+    "language_model.model.layers.27.mlp.experts": "1",
+    "language_model.model.layers.29.mlp.experts": "1",
+    "language_model.model.layers.30.mlp.experts": "1",
+    "language_model.model.layers.31.mlp.experts": "1",
+    "language_model.model.layers.32.mlp.experts": "1",
+    "language_model.model.layers.33.mlp.experts": "1",
+    "language_model.model.layers.34.mlp.experts": "1",
+    "language_model.model.layers.35.mlp.experts": "1",
+    "language_model.model.layers.36.mlp.experts": "1",
+    "language_model.model.layers.37.mlp.experts": "1",
+    "language_model.model.layers.38.mlp.experts": "1",
+    "language_model.model.layers.39.mlp.experts": "1",
+    "language_model.model.layers.28.mlp.experts": "2"
+  },
+  "percentiles": [
+    50,
+    95,
+    99
+  ],
+  "reference_for_changes": "decodeonly-active_rank_sparse",
+  "request_ids": [
+    "jbL4U2H_0",
+    "795KMlQ_0",
+    "UQWWfNB_0",
+    "Ez4Up7Z_0",
+    "fcxU0TT_0",
+    "juND8Ql_0",
+    "vH787Fr_0",
+    "pngR6CU_0"
+  ]
+}

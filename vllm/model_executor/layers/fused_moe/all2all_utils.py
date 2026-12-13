@@ -526,7 +526,10 @@ def maybe_make_prepare_finalize(
                 and quant_config is not None
                 and quant_config.quant_dtype is None
             ):
-                from .prepare_finalize.sparse import SparseTokenPrepareAndFinalize
+                from .prepare_finalize.sparse import (
+                    DecodeOnlyImpl,
+                    SparseTokenPrepareAndFinalize,
+                )
 
                 layers = config.compilation_config.static_forward_context
                 name = next(
@@ -564,9 +567,22 @@ def maybe_make_prepare_finalize(
                         return TokenPrefillEP8(name, options.get("min_token_rows", 128))
                     if "token_shm" in options:
                         options = {k: v for k, v in options.items() if k != "token_shm"}
-                    return SparseTokenPrepareAndFinalize(
+                    if (
+                        all2all_manager.world_size == 8
+                        and backend == "active_rank_sparse"
+                    ):
+                        from .prepare_finalize.decode_ep8 import ActiveDecodeEP8
+
+                        return ActiveDecodeEP8(backend, name, **options)
+                    sparse = SparseTokenPrepareAndFinalize(
                         backend, name, ep_size=all2all_manager.world_size, **options
                     )
+                    if (
+                        sparse.scheduler.active_only
+                        or backend == "token_sparse_active_rank"
+                    ):
+                        sparse.modular_impl = DecodeOnlyImpl
+                    return sparse
             logger.warning_once("Sparse EP requires eager modular BF16, using AG/RS")
         prepare_finalize = make_moe_prepare_and_finalize_naive_dp_ep(
             use_monolithic=use_monolithic,

@@ -1268,7 +1268,6 @@ class FusedMoEExpertsMonolithic(FusedMoEExperts):
 ################################################################################
 
 
-@final
 class FusedMoEKernelModularImpl:
     def __init__(
         self,
@@ -1939,7 +1938,10 @@ class FusedMoEKernel:
         if isinstance(
             prepare_finalize, FusedMoEPrepareAndFinalizeModular
         ) and isinstance(fused_experts, FusedMoEExpertsModular):
-            self.impl = FusedMoEKernelModularImpl(
+            impl_type = getattr(
+                prepare_finalize, "modular_impl", FusedMoEKernelModularImpl
+            )
+            self.impl = impl_type(
                 prepare_finalize,
                 fused_experts,
             )
