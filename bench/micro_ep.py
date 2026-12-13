@@ -9,7 +9,8 @@ import os
 from datetime import timedelta
 from itertools import product
 from pathlib import Path
-from time import perf_counter_ns
+from time import perf_counter_ns, sleep
+from typing import cast
 
 import numpy as np
 import torch
@@ -22,7 +23,7 @@ from vllm.distributed import (
     init_distributed_environment,
     initialize_model_parallel,
 )
-from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.forward_context import DPMetadata, get_forward_context, set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FUSED_MOE_UNQUANTIZED_CONFIG,
@@ -40,12 +41,14 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.sparse import (
     SparseTokenPrepareAndFinalize,
 )
 from vllm.model_executor.layers.fused_moe.sparse_scheduler import (
+    ACTIVE,
     BASE,
+    BOTH,
     TOKEN,
 )
 from vllm.v1.worker.workspace import init_workspace_manager
 
-BACKENDS = (BASE, TOKEN)
+BACKENDS = (BASE, TOKEN, ACTIVE, BOTH)
 DTYPE = torch.bfloat16
 ROUTES = ("uniform", "20", "37.5", "60", "75", "local", "cross")
 
@@ -112,6 +115,9 @@ def cases(args, rank):
             [5, 1, 3, 0],
         ][i % 7]
         sizes = sizes[source:] + sizes[:source]
+        if args.suite in ("delay", "straggler"):
+            sizes = [0, 8, 0, 0]
+            route = "single"
         k = (1, 2, 8)[i % 3]
         yield route, "mixed", sizes, *synthetic(sizes[rank], k, route, rank, 64, rng)
 
@@ -129,6 +135,7 @@ def build(
     args,
     *,
     marlin=None,
+    layer="bench",
 ):
     peers = config.parallel_config.data_parallel_size
     parallel = FusedMoEParallelConfig.make(1, 1, peers, 1, config.parallel_config)
@@ -159,19 +166,28 @@ def build(
     else:
         pf = SparseTokenPrepareAndFinalize(
             policy,
-            "bench",
+            layer,
             ep_size=peers,
             slots=slots,
             calibration=args.calibration,
             relaxed=args.relaxed,
+            trace_dir=args.output if args.suite == "delay" or args.trace else None,
+            delay_inactive_ms=(
+                args.delay if args.suite in ("delay", "straggler", "decode") else 0
+            ),
         )
     return FusedMoEKernel(pf, impl)
 
 
 @torch.inference_mode()
 def run(args, rank, config, device):
+    if args.suite == "decode":
+        from decode_ep import measure
+
+        measure(args, rank, config, device, build)
+        return
     hidden, intermediate, experts = (4096, 2048, 64)
-    if args.suite == "replay":
+    if args.suite in ("replay", "straggler"):
         hidden, intermediate, experts = 2048, 512, 256
     elif args.suite not in ("matrix", "token"):
         hidden, intermediate = 256, 128
@@ -215,10 +231,20 @@ def run(args, rank, config, device):
             counts = torch.tensor(sizes, dtype=torch.int32)
             with (
                 set_forward_context(None, config, n, counts),
-                get_forward_context().dp_metadata.sp_local_sizes(1, use_ep=True),
+                cast(DPMetadata, get_forward_context().dp_metadata).sp_local_sizes(
+                    1, use_ep=True
+                ),
             ):
                 for slots in [1, 2] if args.suite in ("matrix", "token") else [2]:
                     modes = (BASE, "sparse_auto") if args.calibration else BACKENDS
+                    if args.suite == "token":
+                        modes = (BASE, TOKEN)
+                    if args.suite == "stress":
+                        modes = (BASE, (BOTH, ACTIVE, TOKEN)[(i // 3) % 3])
+                    if args.suite == "delay":
+                        modes = (BASE, BOTH)
+                    if args.suite == "straggler":
+                        modes = (BASE, ACTIVE)
                     for mode in modes:
                         key = (k, mode, slots)
                         if key not in kernels:
@@ -240,7 +266,18 @@ def run(args, rank, config, device):
                             dist.barrier()
                             torch.accelerator.synchronize()
                             start = perf_counter_ns()
+                            if args.suite == "straggler":
+                                if mode == ACTIVE:
+                                    pf.delay = args.delay
+                                elif rank in (2, 3) and args.delay:
+                                    sleep(args.delay / 1000)
                             results = [kernel.apply(*inputs)]
+                            first_us = 0.0
+                            if args.suite == "straggler":
+                                torch.accelerator.synchronize()
+                                first_us = (perf_counter_ns() - start) / 1000
+                                if mode == ACTIVE:
+                                    pf.delay = 0
                             first = getattr(pf, "stats", {})
                             if slots == 2:
                                 results.append(kernel.apply(*inputs))
@@ -297,12 +334,15 @@ def run(args, rank, config, device):
                                 dispatch_rows=rows,
                                 dispatch_bytes=rows
                                 * (2 * hidden + 8 * k + (8 if actual != BASE else 0)),
-                                combine_rows=(peers - 1) * sum(sizes),
+                                combine_rows=rows
+                                if actual in (ACTIVE, BOTH)
+                                else (peers - 1) * sum(sizes),
                                 analysis_us=stats.get("analysis_us", 0),
                                 metadata_us=stats.get("metadata_us", 0),
                                 host_wait_us=stats.get("host_wait_us", 0),
                                 decision_us=stats.get("decision_us", 0),
                                 switch_us=first.get("switch_us", 0),
+                                first_us=first_us,
                             )
                             if writer is None:
                                 writer = csv.DictWriter(f, fieldnames=list(row))
@@ -318,7 +358,10 @@ def run(args, rank, config, device):
 
 def main(worker=run):
     parser = argparse.ArgumentParser()
-    parser.add_argument("suite", choices=["matrix", "stress", "replay", "token"])
+    parser.add_argument(
+        "suite",
+        choices=["matrix", "stress", "replay", "delay", "straggler", "decode", "token"],
+    )
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=31415)
     parser.add_argument("--steps", type=int, default=1000)
@@ -326,10 +369,26 @@ def main(worker=run):
     parser.add_argument("--replay", type=Path, default=Path("results/trace-token"))
     parser.add_argument("--relaxed", action="store_true")
     parser.add_argument("--calibration", type=Path)
+    parser.add_argument("--delay", type=float, default=0)
+    parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--burst", type=int, default=16)
     parser.add_argument("--topk", type=int, nargs="+", default=[1, 2, 8])
-    parser.add_argument("--rows", type=int, nargs="+", default=[128, 512])
-    parser.add_argument("--shapes", nargs="+", default=["uniform", "local", "cross"])
+    parser.add_argument("--rows", type=int, nargs="+")
+    parser.add_argument(
+        "--shapes",
+        nargs="+",
+    )
+    parser.add_argument("--wide", action="store_true")
+    parser.add_argument("--marlin", type=Path, help="Local Qwen4 FP8 replay checkpoint")
     args = parser.parse_args()
+    if not args.rows:
+        args.rows = [128, 512] if args.suite == "token" else [1, 2, 4, 8, 16]
+    if not args.shapes:
+        args.shapes = (
+            ["uniform", "local", "cross"]
+            if args.suite == "token"
+            else ["local", "remote", "pair", "fan", "padded", "all"]
+        )
     if args.calibration:
         args.calibration = json.loads(args.calibration.read_text())
     args.output.mkdir(parents=True, exist_ok=True)

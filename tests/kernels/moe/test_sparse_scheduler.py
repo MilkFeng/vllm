@@ -4,8 +4,10 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.sparse_scheduler import (
+    ACTIVE,
     AUTO,
     BASE,
+    BOTH,
     TOKEN,
     SparseMoEScheduler,
     analyze_routes,
@@ -93,8 +95,8 @@ def test_ep8_token_rows_keep_rank_seven_and_repeated_expert_assignments():
 
 def test_receive_only_and_local_only():
     inputs = metadata([[[16, 17], [16, 1]], [], [[32, 33]], []])
-    p = SparseMoEScheduler(TOKEN).plan(*inputs)
-    assert p.backend == TOKEN
+    p = SparseMoEScheduler(BOTH).plan(*inputs)
+    assert p.backend == BOTH
     assert p.active_rank_mask == (True, True, True, False)
     assert p.active_send == (True, False, True, False)
     assert p.recv_count[1] == (2, 0, 0, 0)
@@ -110,15 +112,46 @@ def test_invalid_metadata_aborts():
         SparseMoEScheduler(TOKEN).plan(*inputs)
 
 
-def test_memory_fallback():
+def test_precision_and_fallback():
     inputs = metadata([[[0, 16, 32]], [], [], []])
+    assert SparseMoEScheduler(ACTIVE).plan(*inputs).fallback_reason == "reduction_order"
+    assert SparseMoEScheduler(ACTIVE, relaxed=True).plan(*inputs).backend == ACTIVE
     assert SparseMoEScheduler(TOKEN).plan(*inputs, "memory").backend == BASE
+    assert SparseMoEScheduler(ACTIVE).plan(*metadata([[[0, 1]]] * 4)).backend == BASE
+
+
+def test_trio_requires_qualified_single_source_and_two_remote_peers():
+    empty = [[-1] * 8]
+    routes = [[[0, 16, 32, 1, 17, 33, 2, 3]], empty, empty, empty]
+    sched = SparseMoEScheduler(ACTIVE)
+    records, sizes, _ = metadata(routes)
+    assert sched.plan(records, sizes, 2048).fallback_reason == "reduction_order"
+    p = sched.plan(records, sizes, 2048, trio_ready=True)
+    assert p.token_policy == "decode_trio"
+    assert p.precision_contract == "exact"
+    assert p.active_rank_mask == (True, True, True, False)
+    assert p.send_count[0] == (1, 1, 1, 0)
+    assert sched.plan(records, sizes, 2048, "oom", trio_ready=True).backend == BASE
+    routes[1] = [[16] * 8]
+    assert sched.plan(*metadata(routes), trio_ready=True).backend == BASE
+    routes[1] = empty
+    routes[0] = [[16, 32, 48, 17, 33, 49, 18, 34]]
+    assert (
+        sched.plan(*metadata(routes), trio_ready=True).fallback_reason == "all_active"
+    )
+    routes[0] = [[16, 32, 17, 33, 18, 34, 19, 35]]
+    records, sizes, _ = metadata(routes)
+    assert (
+        sched.plan(records, sizes, 2048, trio_ready=True).token_policy == "decode_trio"
+    )
 
 
 @pytest.mark.parametrize(
     "policy,rows",
     [
+        (BOTH, [[[16, 17]], [], [], []]),
         (TOKEN, [[[16, 17]], [[32, 33]], [[48, 49]], [[0, 1]]]),
+        (ACTIVE, [[[16, 32]], [], [], []]),
     ],
 )
 def test_calibration_and_residence(policy, rows):
@@ -145,6 +178,7 @@ def test_independent_batch_windows():
         min_residence=1,
         paths={
             TOKEN: dict(costs, hidden=4096, min_source=512, max_source=512),
+            ACTIVE: dict(costs, hidden=4096, max_source=16, max_active=1),
         },
     )
     scheduler = SparseMoEScheduler(AUTO, calibration=cfg)
@@ -153,9 +187,33 @@ def test_independent_batch_windows():
     assert not scheduler.can_bypass([512] * 4, 4096)
     small = metadata([[[0, 1]], [], [], []])
     assert scheduler.plan(*small).backend == BASE
-    assert scheduler.plan(*small).backend == BASE
+    assert scheduler.plan(*small).backend == ACTIVE
     assert scheduler.plan(*metadata([[[16, 17]], [], [], []])).backend == BASE
     large = metadata(
         [[[0, 1]] * 512, [[16, 17]] * 512, [[32, 33]] * 512, [[48, 49]] * 512]
     )
     assert scheduler.plan(*large).backend == TOKEN
+
+
+def test_decode_calibration_excludes_remote_and_multiple_sources():
+    window = dict(
+        hidden=2048,
+        max_sources=1,
+        max_active=1,
+        max_source=16,
+        p50_us=500,
+        p95_us=540,
+        baseline_p50_us=570,
+        baseline_p95_us=600,
+        switch_us=25,
+    )
+    scheduler = SparseMoEScheduler(AUTO, calibration={"paths": {ACTIVE: window}})
+    assert scheduler.can_bypass([1, 1, 0, 0], 2048)
+    assert scheduler.can_bypass([0, 17, 0, 0], 2048)
+    assert not scheduler.can_bypass([0, 1, 0, 0], 2048)
+    for _ in range(4):
+        summaries, sizes, _ = metadata([[], [[16, 17]], [], []])
+        plan = scheduler.plan(summaries, sizes, 2048)
+    assert plan.backend == ACTIVE
+    summaries, sizes, _ = metadata([[], [[32, 33]], [], []])
+    assert scheduler.plan(summaries, sizes, 2048).backend == BASE

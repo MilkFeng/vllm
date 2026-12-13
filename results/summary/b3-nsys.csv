@@ -1,0 +1,33 @@
+stage,gpu,kernel,launches,total_us
+EP combine active_rank_sparse,0,combine,163,9301.012
+EP combine active_rank_sparse,0,vectorized_elementwise_kernel,7,15.936
+EP combine active_rank_sparse,1,combine,113,941.616
+EP combine active_rank_sparse,1,vectorized_elementwise_kernel,57,129.821
+EP combine active_rank_sparse,2,combine,115,954.784
+EP combine active_rank_sparse,2,vectorized_elementwise_kernel,55,99.487
+EP combine active_rank_sparse,3,combine,119,2340.74
+EP combine active_rank_sparse,3,vectorized_elementwise_kernel,51,115.871
+EP dispatch active_rank_sparse,0,dispatch,163,2532.395
+EP dispatch active_rank_sparse,1,dispatch,113,964.455
+EP dispatch active_rank_sparse,2,dispatch,115,1260.509
+EP dispatch active_rank_sparse,3,dispatch,119,1070.311
+EP experts,0,act_and_mul_kernel,157,772.685
+EP experts,0,count_and_sort_expert_tokens_kernel,157,494.483
+EP experts,0,fused_moe_kernel,314,5030.327
+EP experts,0,moe_align_block_size_kernel,157,1044.512
+EP experts,0,moe_sum_vec_kernel,157,874.451
+EP experts,1,act_and_mul_kernel,113,553.017
+EP experts,1,count_and_sort_expert_tokens_kernel,113,298.965
+EP experts,1,fused_moe_kernel,226,3604.554
+EP experts,1,moe_align_block_size_kernel,113,683.568
+EP experts,1,moe_sum_vec_kernel,113,596.304
+EP experts,2,act_and_mul_kernel,115,566.399
+EP experts,2,count_and_sort_expert_tokens_kernel,115,302.464
+EP experts,2,fused_moe_kernel,230,3704.821
+EP experts,2,moe_align_block_size_kernel,115,693.568
+EP experts,2,moe_sum_vec_kernel,115,629.471
+EP experts,3,act_and_mul_kernel,118,586.801
+EP experts,3,count_and_sort_expert_tokens_kernel,118,370.97
+EP experts,3,fused_moe_kernel,236,3808.096
+EP experts,3,moe_align_block_size_kernel,118,786.223
+EP experts,3,moe_sum_vec_kernel,118,689.707

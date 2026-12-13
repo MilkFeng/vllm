@@ -501,10 +501,13 @@ def maybe_make_prepare_finalize(
             extra = config.additional_config
             options = extra.get("sparse_moe", {}) if isinstance(extra, dict) else {}
             if backend == "sparse_auto":
-                from .sparse_scheduler import TOKEN, SparseMoEScheduler
+                from .sparse_scheduler import ACTIVE, BOTH, TOKEN, SparseMoEScheduler
 
                 paths = options.get("calibration", {}).get("paths", {})
-                if not SparseMoEScheduler.profitable(paths.get(TOKEN, {})):
+                if not any(
+                    SparseMoEScheduler.profitable(paths.get(p, {}))
+                    for p in (TOKEN, ACTIVE, BOTH)
+                ):
                     logger.info_once("No calibrated sparse EP gain, using native AG/RS")
                     return make_moe_prepare_and_finalize_naive_dp_ep(
                         use_monolithic=use_monolithic,

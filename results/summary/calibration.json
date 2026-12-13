@@ -1,0 +1,25 @@
+{
+  "paths": {
+    "token_sparse": {
+      "p50_us": 1457.2393,
+      "p95_us": 1826.1349,
+      "baseline_p50_us": 577.5483,
+      "baseline_p95_us": 726.0554,
+      "switch_us": 2.829
+    },
+    "active_rank_sparse": {
+      "p50_us": 1035.8965,
+      "p95_us": 1349.3295,
+      "baseline_p50_us": 577.5483,
+      "baseline_p95_us": 726.0554,
+      "switch_us": 10.118
+    },
+    "token_sparse_active_rank": {
+      "p50_us": 1025.928,
+      "p95_us": 1330.2564,
+      "baseline_p50_us": 577.5483,
+      "baseline_p95_us": 726.0554,
+      "switch_us": 8.661
+    }
+  }
+}

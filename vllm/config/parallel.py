@@ -50,7 +50,9 @@ DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
 ]
-SparseAll2AllBackend = Literal["token_sparse", "sparse_auto"]
+SparseAll2AllBackend = Literal[
+    "token_sparse", "active_rank_sparse", "token_sparse_active_rank", "sparse_auto"
+]
 SPARSE_ALL2ALL_BACKENDS = get_args(SparseAll2AllBackend)
 All2AllBackend = Literal[
     "baseline",
@@ -150,7 +152,10 @@ def _resolve_all2all_backend(config: "ParallelConfig") -> All2AllBackend:
         not config.enable_expert_parallel
         or (
             config.data_parallel_size != 4
-            and not (config.data_parallel_size == 8 and requested == "token_sparse")
+            and not (
+                config.data_parallel_size == 8
+                and requested == "token_sparse"
+            )
         )
         or config.tensor_parallel_size != 1
         or config.prefill_context_parallel_size != 1
@@ -386,7 +391,9 @@ class ParallelConfig:
       MoE-EP backend; "allgather_reducescatter" otherwise
 
     - "baseline": Alias for allgather_reducescatter
-    - "token_sparse": Experimental eager BF16 dispatch for EP=DP=4 or 8
+    - "token_sparse", "active_rank_sparse", "token_sparse_active_rank": Experimental
+      eager EP=DP=4 BF16 point-to-point dispatch policies. The standalone
+      token backend also supports EP=DP=8.
     - "sparse_auto": Select an experimental policy using calibration data
     - "allgather_reducescatter": All2all based on allgather and reducescatter
     - "alltoall_batched": All2all based on all_to_all_single, routing each

@@ -1,0 +1,20 @@
+{
+  "paths": {
+    "active_rank_sparse": {
+      "hidden": 2048,
+      "max_source": 16,
+      "max_sources": 1,
+      "max_active": 1,
+      "switch_us": 25.0,
+      "experts": 256,
+      "expert_kernel": "TritonExperts",
+      "require_native": true,
+      "baseline_p50_us": 572.8939250000001,
+      "p50_us": 501.78740000000005,
+      "baseline_p95_us": 596.8704262499999,
+      "p95_us": 561.4494575,
+      "baseline_p99_us": 610.54672175,
+      "p99_us": 727.4105035
+    }
+  }
+}

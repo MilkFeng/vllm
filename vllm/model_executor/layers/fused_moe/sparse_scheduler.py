@@ -12,6 +12,8 @@ from vllm.triton_utils import tl, triton
 EP = 4
 BASE = "baseline"
 TOKEN = "token_sparse"
+ACTIVE = "active_rank_sparse"
+BOTH = "token_sparse_active_rank"
 AUTO = "sparse_auto"
 
 
@@ -39,7 +41,7 @@ class Routes:
         return self.summary[-2]
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["step", "state", "capability"])
 def _route_kernel(
     ids,
     slots,
@@ -52,7 +54,15 @@ def _route_kernel(
     E: tl.constexpr,
     BLOCK: tl.constexpr,
     PEERS: tl.constexpr,
+    header=None,
+    step=0,
+    state=0,
+    capability=0,
 ):
+    if header is not None:
+        tl.store(header, state)
+        tl.store(header + 1, step)
+        tl.store(header + 15, capability)
     t = tl.arange(0, BLOCK)
     rows = t < n
     ix = t[:, None] * K + tl.arange(0, K)[None, :]
@@ -98,6 +108,29 @@ def _route_kernel(
     tl.store(tokens + 2 * n + t, local, rows)
     tl.store(tokens + 3 * n + t, (fanout > 0) & ~local & ~dense, rows)
     tl.store(tokens + 4 * n + t, dense, rows)
+
+
+def active_summary(ids, rank, num_experts, scratch, packet, step, state, capability):
+    """Write the dynamic header and route summary in a single launch."""
+    n, k = ids.shape
+    _route_kernel[(1,)](
+        ids,
+        scratch[0],
+        scratch[1],
+        scratch[2],
+        packet[16:],
+        n,
+        rank,
+        k,
+        num_experts,
+        32,
+        EP,
+        packet,
+        step,
+        state,
+        capability,
+        num_warps=1,
+    )
 
 
 def _gpu_routes(ids, weights, rank, num_experts, ep_size):
@@ -214,7 +247,7 @@ class SparseMoEPlan:
 
 class SparseMoEScheduler:
     def __init__(self, backend, *, relaxed=False, calibration=None, slots=1):
-        if backend not in (BASE, TOKEN, AUTO) or slots not in (1, 2):
+        if backend not in (BASE, TOKEN, ACTIVE, BOTH, AUTO) or slots not in (1, 2):
             raise ValueError("Invalid sparse policy or slot count")
         self.backend = backend
         self.relaxed = relaxed
@@ -222,6 +255,12 @@ class SparseMoEScheduler:
         self.slots = slots
         self.previous = BASE
         self.residence = 0
+        paths = self.calibration.get("paths", {})
+        self.active_only = backend == ACTIVE or (
+            backend == AUTO
+            and self.profitable(paths.get(ACTIVE, {}))
+            and not any(self.profitable(paths.get(p, {})) for p in (TOKEN, BOTH))
+        )
 
     def matches(self, policy, sizes, hidden):
         record = self.calibration.get("paths", {}).get(policy, {})
@@ -229,15 +268,27 @@ class SparseMoEScheduler:
             record.get("hidden", hidden) == hidden
             and min(sizes) >= record.get("min_source", 0)
             and max(sizes) <= record.get("max_source", max(sizes))
+            and sum(n > 0 for n in sizes) <= record.get("max_sources", EP)
         )
 
     def can_bypass(self, sizes, hidden):
+        if self.backend == AUTO and self.active_only:
+            return not self.matches(ACTIVE, sizes, hidden)
         paths = self.calibration.get("paths", {})
-        return self.backend == AUTO and not (
-            self.matches(TOKEN, sizes, hidden) and self.profitable(paths.get(TOKEN, {}))
+        return self.backend == AUTO and not any(
+            self.matches(p, sizes, hidden) and self.profitable(paths.get(p, {}))
+            for p in (TOKEN, ACTIVE, BOTH)
         )
 
-    def plan(self, summaries, sizes, hidden, unsupported=None):
+    def plan(
+        self,
+        summaries,
+        sizes,
+        hidden,
+        unsupported=None,
+        *,
+        trio_ready=False,
+    ):
         peers = len(sizes)
         if len(summaries) != peers or not (
             peers == EP or (peers == 8 and self.backend == TOKEN)
@@ -275,12 +326,24 @@ class SparseMoEScheduler:
         if policy == AUTO:
             cfg = self.calibration
             use_tokens = (
-                self.matches(TOKEN, sizes, hidden)
+                not self.active_only
+                and self.matches(TOKEN, sizes, hidden)
                 and ratio <= cfg.get("max_remote_ratio", 0.6)
                 and hist[1] + hist[2] >= valid * 0.5
                 and peak_send * hidden * 2 >= cfg.get("min_bytes", 65536)
             )
-            policy = TOKEN if use_tokens else BASE
+            active_cfg = cfg.get("paths", {}).get(ACTIVE, {})
+            use_active = (
+                self.matches(ACTIVE, sizes, hidden)
+                and sum(active) <= min(EP - 1, active_cfg.get("max_active", EP - 1))
+                and peak_recv <= cfg.get("max_recv", 2048)
+            )
+            if use_active:
+                policy = (
+                    BOTH if use_tokens and self.matches(BOTH, sizes, hidden) else ACTIVE
+                )
+            else:
+                policy = TOKEN if use_tokens else BASE
             history = cfg.get("paths", {}).get(policy, {})
             if not reason:
                 if not self.residence:
@@ -295,17 +358,38 @@ class SparseMoEScheduler:
                     history
                 ):
                     reason = "no_calibrated_gain"
+        trio = (
+            trio_ready
+            and policy == ACTIVE
+            and hidden == 2048
+            and tuple(sizes) == (1,) * EP
+            and valid == 1
+            and sum(active) == 3
+            and peak_send == 2
+        )
+        if not reason and policy in (ACTIVE, BOTH):
+            if all(active):
+                reason = "all_active"
+            elif not self.relaxed and not trio and (hist[3] or hist[4]):
+                reason = "reduction_order"
         if reason:
             policy = BASE
         switched = policy != self.previous
         self.residence = 1 if switched else self.residence + 1
         self.previous = policy
         wire = send
+        if policy == ACTIVE:
+            # Ablation: transmit the entire source batch on each live edge.
+            wire = tuple(
+                tuple(sizes[src] if count else 0 for count in row)
+                for src, row in enumerate(send)
+            )
         if policy == BASE:
             wire = tuple((n,) * peers for n in sizes)
+        edge_policy = "decode_trio" if trio else "whole_edge"
         return SparseMoEPlan(
             policy,
-            "gather" if policy == BASE else "local_sparse_dense",
+            {BASE: "gather", ACTIVE: edge_policy}.get(policy, "local_sparse_dense"),
             active,
             edges,
             "dual" if self.slots == 2 else "single",

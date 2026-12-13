@@ -1,0 +1,116 @@
+{
+  "rounds": 2371,
+  "trailing_dummy": [
+    [
+      63,
+      "language_model.model.layers.11.mlp.experts",
+      1
+    ],
+    [
+      63,
+      "language_model.model.layers.11.mlp.experts",
+      2
+    ],
+    [
+      63,
+      "language_model.model.layers.11.mlp.experts",
+      3
+    ]
+  ],
+  "native_decode": 2371,
+  "backends": {
+    "baseline": 1746,
+    "active_rank_sparse": 625
+  },
+  "reasons": {
+    "marlin_exact_shape": 360,
+    "all_active": 1386
+  },
+  "active": {
+    "4": 1705,
+    "0": 251,
+    "3": 392,
+    "2": 23
+  },
+  "sparse_active": {
+    "3": 391,
+    "2": 23,
+    "0": 211
+  },
+  "fanout": {
+    "0": 8204,
+    "1": 1,
+    "2": 531,
+    "3": 5089,
+    "4": 9379
+  },
+  "peak_bytes": 14752082432,
+  "verification": {
+    "bad_dispatch": 0,
+    "partial_bits_differ": 0,
+    "output_bits_differ": 0,
+    "checked": 2500
+  },
+  "max_error": {
+    "partial_max_abs": 0,
+    "output_max_abs": 0
+  },
+  "dispatch_bytes": 261734904,
+  "combine_bytes": 257708032,
+  "reference_dispatch_bytes": 289585920,
+  "reference_combine_bytes": 285130752,
+  "times": {
+    "analysis_us": {
+      "analysis_us_p50": 38.1335,
+      "analysis_us_p95": 125.0306,
+      "analysis_us_p99": 143.8842
+    },
+    "metadata_us": {
+      "metadata_us_p50": 92.1185,
+      "metadata_us_p95": 767.5777,
+      "metadata_us_p99": 1541.5687
+    },
+    "host_wait_us": {
+      "host_wait_us_p50": 83.725,
+      "host_wait_us_p95": 759.2551,
+      "host_wait_us_p99": 1534.6398
+    },
+    "decision_us": {
+      "decision_us_p50": 44.462,
+      "decision_us_p95": 57.6793,
+      "decision_us_p99": 2732.9976
+    },
+    "planning_us": {
+      "planning_us_p50": 286.256,
+      "planning_us_p95": 1098.9088,
+      "planning_us_p99": 3128.8911
+    },
+    "dispatch_us": {
+      "dispatch_us_p50": 162.48,
+      "dispatch_us_p95": 890.0112,
+      "dispatch_us_p99": 1278.3872
+    },
+    "expert_us": {
+      "expert_us_p50": 317.44,
+      "expert_us_p95": 358.4,
+      "expert_us_p99": 412.672
+    },
+    "combine_us": {
+      "combine_us_p50": 129.024,
+      "combine_us_p95": 338.0704,
+      "combine_us_p99": 486.9075
+    },
+    "switch_us": {
+      "switch_us_p50": 0.0,
+      "switch_us_p95": 4.949,
+      "switch_us_p99": 5.5624
+    }
+  },
+  "one_token": {
+    "(4, 'gather', 4)": 881,
+    "(3, 'decode_trio', 3)": 375,
+    "(4, 'gather', 3)": 105,
+    "(2, 'whole_edge', 2)": 23,
+    "(3, 'decode_trio', 2)": 16
+  }
+}

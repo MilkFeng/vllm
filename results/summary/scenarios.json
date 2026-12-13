@@ -1,0 +1,26 @@
+{
+  "max_remote_ratio": 0.4,
+  "min_bytes": 0,
+  "paths": {
+    "active_rank_sparse": {
+      "hidden": 4096,
+      "max_source": 16,
+      "max_active": 1,
+      "p50_us": 1084.47075,
+      "p95_us": 1322.850075,
+      "baseline_p50_us": 625.3095000000001,
+      "baseline_p95_us": 818.6027250000001,
+      "switch_us": 25.0
+    },
+    "token_sparse": {
+      "hidden": 4096,
+      "min_source": 512,
+      "max_source": 512,
+      "p50_us": 5102.4965,
+      "p95_us": 5616.354075,
+      "baseline_p50_us": 6154.995,
+      "baseline_p95_us": 6880.786499999999,
+      "switch_us": 25.0
+    }
+  }
+}

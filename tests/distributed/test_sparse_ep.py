@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GPU regression for sparse dispatch, empty ranks and round consistency."""
+"""GPU regressions for sparse dispatch, empty ranks and protocol switches."""
 
 import hashlib
 import json
@@ -18,7 +18,9 @@ def check_transport(args, rank, config, device):
     import torch
 
     from bench.micro_ep import (
+        ACTIVE,
         BASE,
+        BOTH,
         DTYPE,
         FUSED_MOE_UNQUANTIZED_CONFIG,
         TOKEN,
@@ -42,7 +44,7 @@ def check_transport(args, rank, config, device):
         get_forward_context().dp_metadata.sp_local_sizes(1, use_ep=True),
     ):
         for fault in ("config", "dtype", "route"):
-            mode = "sparse_auto" if fault == "config" and rank == 3 else TOKEN
+            mode = "sparse_auto" if fault == "config" and rank == 3 else ACTIVE
             pf = build(
                 config, rank, device, 256, 128, 64, 1, mode, 1, args
             ).prepare_finalize
@@ -83,7 +85,7 @@ def check_transport(args, rank, config, device):
         x = (torch.arange(n * 257, device=device).view(n, 257) % 31 + rank * 32).to(
             DTYPE
         )
-        for mode in (BASE, TOKEN):
+        for mode in (BASE, TOKEN, ACTIVE, BOTH):
             kernel = build(config, rank, device, 256, 128, 64, k, mode, 1, args)
             pf = kernel.prepare_finalize
             with (
@@ -111,6 +113,86 @@ def check_transport(args, rank, config, device):
                     assert torch.equal(
                         result.view(torch.int16), reference.view(torch.int16)
                     )
+
+
+def check_three_active(args, rank, config, device):
+    """Rotate peer roles and alternate IPC, native and empty-source rounds."""
+    import torch
+
+    from bench.micro_ep import (
+        ACTIVE,
+        BASE,
+        DTYPE,
+        FUSED_MOE_UNQUANTIZED_CONFIG,
+        build,
+        determine_expert_map,
+        get_forward_context,
+        set_forward_context,
+    )
+    from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
+        TopKWeightAndReduceNoOP,
+    )
+
+    expert_map = determine_expert_map(4, rank, 256)[1].to(device)
+    paths = [
+        build(config, rank, device, 2048, 512, 256, 8, mode, 2, args).prepare_finalize
+        for mode in (BASE, ACTIVE)
+    ]
+    for step in range(64):
+        src = (step // 4) % 4
+        peers = [(src + i) % 4 for i in (1, 2, 3)]
+        peers.pop((step // 16) % 3)
+        dest = [src, *peers]
+        sizes = [1] * 4
+        if step % 4 == 1:
+            dest = peers
+        elif step % 4 == 2:
+            dest = list(range(4))
+        elif step % 4 == 3:
+            sizes = [int(r == src) for r in range(4)]
+        n = sizes[rank]
+        row = [64 * dest[i % len(dest)] + i for i in range(8)]
+        ids = torch.tensor(
+            [row if rank == src else [-1] * 8], device=device, dtype=torch.int32
+        )[:n]
+        weights = torch.full((n, 8), 0.125, device=device)
+        x = torch.full((n, 2048), step + rank, device=device, dtype=DTYPE)
+        with (
+            set_forward_context(
+                None, config, n, torch.tensor(sizes, dtype=torch.int32)
+            ),
+            get_forward_context().dp_metadata.sp_local_sizes(1, use_ep=True),
+        ):
+            for pf in paths:
+                rx, _, _, ri, rw = pf.prepare(
+                    x,
+                    weights,
+                    ids,
+                    256,
+                    expert_map,
+                    False,
+                    FUSED_MOE_UNQUANTIZED_CONFIG,
+                )
+                hit = (ri // 64 == rank).any(dim=1)
+                if pf is paths[0]:
+                    reference = [t[hit].clone() for t in (rx, ri, rw)]
+                else:
+                    for t, expected in zip((rx, ri, rw), reference):
+                        assert torch.equal(t[hit], expected)
+                    assert (pf.last_plan.token_policy == "decode_trio") == (
+                        step % 4 < 2
+                    )
+                    if step % 4 < 2 and rank not in dest:
+                        assert len(rx) == 0
+                # Only a remote-first BF16 reduction preserves the unit term.
+                value = 1 if rank == src else (512 if rank == peers[0] else -512)
+                partial = torch.full_like(rx, value) * hit[:, None]
+                result = torch.empty_like(x)
+                pf.finalize(result, partial, rw, ri, False, TopKWeightAndReduceNoOP())
+                if pf is paths[0]:
+                    expected_output = result.view(torch.int16)
+                else:
+                    assert torch.equal(result.view(torch.int16), expected_output)
 
 
 def check_token_prefill(args, rank, config, device):
@@ -182,9 +264,10 @@ def worker(args, rank, config, device):
     import torch
 
     from bench.micro_ep import (
+        ACTIVE,
         BASE,
+        BOTH,
         DTYPE,
-        TOKEN,
         MoEActivation,
         build,
         cases,
@@ -196,6 +279,7 @@ def worker(args, rank, config, device):
 
     with torch.inference_mode():
         check_transport(args, rank, config, device)
+        check_three_active(args, rank, config, device)
         for n in (0, 1, 3, 32, 77, 513):
             for k in (1, 2, 8):
                 ids = torch.randint(-1, 64, (n, k), dtype=torch.int32)
@@ -215,7 +299,46 @@ def worker(args, rank, config, device):
         w2 = torch.randn((16, 256, 128), device=device, dtype=DTYPE) * 0.02
         expert_map = determine_expert_map(4, rank, 64)[1].to(device)
         native = build(config, rank, device, 256, 128, 64, 2, BASE, 2, args)
-        tested = build(config, rank, device, 256, 128, 64, 2, TOKEN, 2, args)
+        active = build(config, rank, device, 256, 128, 64, 2, ACTIVE, 2, args)
+        for src in range(4):
+            dst = (src + 1) % 4
+            sizes = torch.zeros(4, dtype=torch.int32)
+            sizes[src] = 3
+            n = 3 if rank == src else 0
+            x = torch.randn((n, 256), dtype=DTYPE, device=device)
+            ids = torch.tensor(
+                [[16 * dst, 16 * dst + 1]], device=device, dtype=torch.int32
+            ).repeat(n, 1)
+            weights = torch.tensor([[0.25, 0.75]], device=device).repeat(n, 1)
+            inputs = (w1, w2, weights, ids, MoEActivation.SILU, 64, expert_map, False)
+            with (
+                set_forward_context(None, config, n, sizes),
+                get_forward_context().dp_metadata.sp_local_sizes(1, use_ep=True),
+            ):
+                ref = native.apply(x.clone(), *inputs)
+                actual = active.apply(x, *inputs)
+                assert active.prepare_finalize.stats["single_edge"]
+                assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+        # Reuse a padded local workspace, change the active pair and then the layout.
+        for counts in ([0, 1, 3, 0], [0, 1, 3, 0], [3, 0, 0, 1], [0, 0, 5, 0]):
+            n = counts[rank]
+            x = torch.randn((n, 256), dtype=DTYPE, device=device)
+            ids = torch.tensor(
+                [[16 * rank, 16 * rank + 3]], device=device, dtype=torch.int32
+            ).repeat(n, 1)
+            weights = torch.tensor([[0.25, 0.75]], device=device).repeat(n, 1)
+            inputs = (w1, w2, weights, ids, MoEActivation.SILU, 64, expert_map, False)
+            with (
+                set_forward_context(
+                    None, config, n, torch.tensor(counts, dtype=torch.int32)
+                ),
+                get_forward_context().dp_metadata.sp_local_sizes(1, use_ep=True),
+            ):
+                ref = native.apply(x.clone(), *inputs)
+                actual = active.apply(x, *inputs)
+                assert active.prepare_finalize.last_plan.max_send_rows == 0
+                assert torch.equal(actual.view(torch.int16), ref.view(torch.int16))
+        tested = build(config, rank, device, 256, 128, 64, 2, BOTH, 2, args)
         batches = []
         for _, _, sizes, ids, weights in cases(args, rank):
             if ids.shape[1] == 2:
@@ -228,9 +351,10 @@ def worker(args, rank, config, device):
                     )
                 )
         results = []
-        counts = Counter()
+        counts = {}
         digest = hashlib.sha256()
-        for kernel in (native, tested):
+        for mode, kernel in ((BASE, native), (BOTH, tested), (ACTIVE, active)):
+            hits = Counter()
             outputs = []
             for i in range(args.steps):
                 sizes, ids, weights, x = batches[i % len(batches)]
@@ -252,13 +376,15 @@ def worker(args, rank, config, device):
                         False,
                     )
                     outputs.append(y.clone())
-                if kernel is tested:
-                    plan = tested.prepare_finalize.last_plan
-                    counts[plan.backend] += 1
+                if mode != BASE:
+                    plan = kernel.prepare_finalize.last_plan
+                    hits[plan.backend] += 1
                     digest.update(json.dumps(asdict(plan), sort_keys=True).encode())
             results.append(torch.cat(outputs).view(torch.int16))
-        assert torch.equal(*results)
-        assert set(counts) == {TOKEN}
+            if mode != BASE:
+                assert torch.equal(results[0], results[-1])
+                assert set(hits) == {BASE, mode}
+                counts[mode] = hits
         report = dict(
             plans=digest.hexdigest(), counts=counts, rows=len(results[0]), errors=0
         )
@@ -298,7 +424,9 @@ def test_four_rank_sequence(tmp_path):
     )
     reports = [json.loads((tmp_path / f"check{r}.json").read_text()) for r in range(4)]
     assert len({r["plans"] for r in reports}) == 1
-    assert all(sum(r["counts"].values()) == 1000 for r in reports)
+    for report in reports:
+        assert len(report["counts"]) == 2
+        assert all(sum(hits.values()) == 1000 for hits in report["counts"].values())
 
 
 if __name__ == "__main__":
